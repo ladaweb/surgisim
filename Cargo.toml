@@ -1,0 +1,11 @@
+[package]
+name = "surgisim"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic simulator and fault-injection harness for a surgical insertion robot axis"
+license = "MIT"
+
+[dependencies]
+
+[profile.release]
+debug = false
