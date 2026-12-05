@@ -1,6 +1,8 @@
+
 # surgisim
 
 A deterministic simulator and fault-injection test harness for one axis of a surgical insertion robot, written in Rust.
+<img width="581" height="675" alt="Screenshot 2026-12-05 155259" src="https://github.com/user-attachments/assets/9af27e47-8362-479a-a40b-72510e9f54e4" />
 
 The robot software runs against simulated hardware on a simulated clock with seeded noise, so the same scenario and seed always give the same result. Any failure can be replayed exactly, and the whole fault suite is fast enough to run on every commit.
 
