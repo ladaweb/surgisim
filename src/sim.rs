@@ -4,35 +4,47 @@ use crate::controller::{Controller, ControllerParams, SafeReason};
 use crate::faults::Fault;
 use crate::rng::Rng;
 
-/// One run of the simulator: a target, a duration, a seed, and any faults.
-#[derive(Debug, Clone)]
-pub struct Scenario {
-    pub name: String,
-    pub seed: u64,
+/// Number of axes: x, y and insertion depth.
+pub const AXES: usize = 3;
+/// Index of the insertion depth axis. Faults are applied to this one.
+pub const DEPTH: usize = 2;
+
+/// Settings for one axis and the parts attached to it.
+#[derive(Debug, Clone, Default)]
+pub struct AxisConfig {
     pub start_pos: f64,
     pub target: f64,
-    pub duration_ms: u64,
-    pub dt_us: u64,
-    pub faults: Vec<Fault>,
     pub axis: AxisParams,
     pub encoder: EncoderParams,
     pub controller: ControllerParams,
 }
 
+/// One run of the simulator: targets, a duration, a seed, and any faults.
+#[derive(Debug, Clone)]
+pub struct Scenario {
+    pub name: String,
+    pub seed: u64,
+    pub duration_ms: u64,
+    pub dt_us: u64,
+    pub faults: Vec<Fault>,
+    /// Per-axis settings, in the order x, y, depth.
+    pub axes: [AxisConfig; AXES],
+}
+
 impl Scenario {
-    /// A 5 mm insertion at 1 kHz with no faults.
+    /// A move to x = 3 mm, y = 2 mm, depth = 5 mm at 1 kHz with no faults.
     pub fn nominal(name: &str, seed: u64) -> Self {
+        let to = |target| AxisConfig {
+            target,
+            ..AxisConfig::default()
+        };
         Self {
             name: name.to_string(),
             seed,
-            start_pos: 0.0,
-            target: 0.005,
             duration_ms: 1500,
             dt_us: 1000,
             faults: Vec::new(),
-            axis: AxisParams::default(),
-            encoder: EncoderParams::default(),
-            controller: ControllerParams::default(),
+            axes: [to(0.003), to(0.002), to(0.005)],
         }
     }
 
@@ -49,34 +61,53 @@ pub struct Report {
     pub name: String,
     pub seed: u64,
     pub ticks: u64,
-    /// True position error at the end of the run, m.
+    /// Largest true position error of any axis at the end of the run, m.
     pub final_error: f64,
-    /// True if the axis ended within 10 µm of the target and was not in a
+    /// True position error of each axis at the end of the run, m.
+    pub axis_errors: [f64; AXES],
+    /// True if every axis ended within 10 µm of its target and none was in a
     /// safe state.
     pub reached_target: bool,
-    /// Why the controller went safe, if it did.
+    /// Why the first controller to go safe did so, if any did.
     pub safe_reason: Option<SafeReason>,
+    /// Which axis that was.
+    pub safe_axis: Option<usize>,
     /// When it went safe, ms of simulated time.
     pub safe_at_ms: Option<u64>,
     /// Time from the first fault to the safe state, ms.
     pub detection_latency_ms: Option<u64>,
-    /// Largest overshoot past the target, m.
+    /// Largest overshoot past a target by any axis, m. Assumes every target
+    /// is above its start position.
     pub max_overshoot: f64,
 }
 
 pub const ARRIVAL_TOLERANCE: f64 = 10e-6;
 
+/// Each axis gets its own noise stream, so adding or reordering axes cannot
+/// change the noise another axis sees. The depth axis uses the seed itself.
+fn axis_seed(seed: u64, i: usize) -> u64 {
+    if i == DEPTH {
+        seed
+    } else {
+        seed ^ (i as u64 + 1).wrapping_mul(0xD1B5_4A32_D192_ED03)
+    }
+}
+
 pub fn run(s: &Scenario) -> Report {
     let mut clock = SimClock::new(s.dt_us);
-    let mut rng = Rng::new(s.seed);
-    let mut axis = Axis::new(s.axis.clone(), s.start_pos);
-    let mut encoder = Encoder::new(s.encoder.clone(), s.start_pos);
-    let mut ctrl = Controller::new(s.controller.clone(), s.target);
+    let mut rngs: [Rng; AXES] = std::array::from_fn(|i| Rng::new(axis_seed(s.seed, i)));
+    let mut axes: [Axis; AXES] =
+        std::array::from_fn(|i| Axis::new(s.axes[i].axis.clone(), s.axes[i].start_pos));
+    let mut encoders: [Encoder; AXES] =
+        std::array::from_fn(|i| Encoder::new(s.axes[i].encoder.clone(), s.axes[i].start_pos));
+    let mut ctrls: [Controller; AXES] =
+        std::array::from_fn(|i| Controller::new(s.axes[i].controller.clone(), s.axes[i].target));
 
     let total = clock.ms_to_ticks(s.duration_ms);
+    let mut first_safe: Option<(usize, SafeReason)> = None;
     let mut safe_at_ms = None;
     let mut max_overshoot: f64 = 0.0;
-    let mut u = 0.0;
+    let mut u = [0.0; AXES];
 
     while clock.ticks() < total {
         let t_ms = clock.now_us() / 1000;
@@ -96,7 +127,7 @@ pub fn run(s: &Scenario) -> Report {
                 }
                 Fault::MotorStall { start_ms } => {
                     if t_ms >= start_ms {
-                        axis.stalled = true;
+                        axes[DEPTH].stalled = true;
                     }
                 }
                 Fault::EncoderJump { start_ms, offset_m } => {
@@ -107,18 +138,28 @@ pub fn run(s: &Scenario) -> Report {
             }
         }
 
-        axis.step(u, clock.dt());
-        let reading = encoder.read(axis.pos + offset, &mut rng, dropped);
-        u = ctrl.update(reading, clock.dt());
+        for i in 0..AXES {
+            let faulty = i == DEPTH;
+            let axis_offset = if faulty { offset } else { 0.0 };
 
-        if safe_at_ms.is_none() && ctrl.safe_reason().is_some() {
-            safe_at_ms = Some(t_ms);
+            axes[i].step(u[i], clock.dt());
+            let reading =
+                encoders[i].read(axes[i].pos + axis_offset, &mut rngs[i], faulty && dropped);
+            u[i] = ctrls[i].update(reading, clock.dt());
+
+            if first_safe.is_none() {
+                if let Some(reason) = ctrls[i].safe_reason() {
+                    first_safe = Some((i, reason));
+                    safe_at_ms = Some(t_ms);
+                }
+            }
+            max_overshoot = max_overshoot.max(axes[i].pos - s.axes[i].target);
         }
-        max_overshoot = max_overshoot.max(axis.pos - s.target);
         clock.tick();
     }
 
-    let final_error = (axis.pos - s.target).abs();
+    let axis_errors: [f64; AXES] = std::array::from_fn(|i| (axes[i].pos - s.axes[i].target).abs());
+    let final_error = axis_errors.iter().copied().fold(0.0, f64::max);
     let first_fault = s.faults.iter().map(Fault::start_ms).min();
     let detection_latency_ms = match (first_fault, safe_at_ms) {
         (Some(f), Some(t)) if t >= f => Some(t - f),
@@ -130,8 +171,10 @@ pub fn run(s: &Scenario) -> Report {
         seed: s.seed,
         ticks: clock.ticks(),
         final_error,
-        reached_target: ctrl.safe_reason().is_none() && final_error <= ARRIVAL_TOLERANCE,
-        safe_reason: ctrl.safe_reason(),
+        axis_errors,
+        reached_target: first_safe.is_none() && final_error <= ARRIVAL_TOLERANCE,
+        safe_reason: first_safe.map(|(_, reason)| reason),
+        safe_axis: first_safe.map(|(i, _)| i),
         safe_at_ms,
         detection_latency_ms,
         max_overshoot,

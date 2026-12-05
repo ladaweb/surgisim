@@ -1,13 +1,14 @@
 
 # surgisim
 
-A deterministic simulator and fault-injection test harness for one axis of a surgical insertion robot, written in Rust.
+A deterministic simulator and fault-injection test harness for a three-axis surgical insertion robot, written in Rust.
 <img width="581" height="675" alt="Screenshot 2026-12-05 155259" src="https://github.com/user-attachments/assets/9af27e47-8362-479a-a40b-72510e9f54e4" />
 
 The robot software runs against simulated hardware on a simulated clock with seeded noise, so the same scenario and seed always give the same result. Any failure can be replayed exactly, and the whole fault suite is fast enough to run on every commit.
 
 ## What it models
 
+- **Three axes** (x, y, insertion depth), each with its own encoder and controller. Faults are currently injected on the depth axis only, and a fault does not yet stop the other axes.
 - **Axis physics:** moving mass, viscous damping, motor force limit, hard travel stops (10 mm of travel).
 - **Encoder:** 1 µm resolution, 0.5 µm Gaussian noise, 2-tick latency, and lost samples.
 - **Controller:** PD position control on a speed-limited setpoint (10 mm/s insertion), running at 1 kHz.
@@ -26,18 +27,18 @@ The robot software runs against simulated hardware on a simulated clock with see
 
 | Scenario | Reached target | Safe state | Worst detection time |
 |---|---|---|---|
-| Nominal 5 mm insertion | 200 / 200 | — | — |
+| Nominal move (x 3 mm, y 2 mm, depth 5 mm) | 200 / 200 | — | — |
 | Brief dropout | 200 / 200 | — | — |
 | Long dropout | 0 / 200 | 200 / 200 encoder lost | 5 ms |
 | Motor stall | 0 / 200 | 200 / 200 stall | 82 ms |
 | Encoder jump | 0 / 200 | 200 / 200 out of bounds | 3 ms |
 
-Nominal runs finish within 0.72 µm of the target with at most 1.01 µm of overshoot. The sweep runs at about 20,000 simulated insertions per second on one core.
+Nominal runs finish within 0.85 µm of the target on every axis with at most 1.04 µm of overshoot. The sweep ran at 3,000 to 4,100 simulated three-axis runs per second in five timings on a Windows machine.
 
 ## Run it
 
 ```bash
-cargo test                        # 10 tests, including determinism
+cargo test                        # 12 tests, including determinism
 cargo run --release -- 200 > runs.csv   # 200 seeds per scenario, CSV out
 ```
 

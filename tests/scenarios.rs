@@ -132,3 +132,22 @@ fn tiny_encoder_jump_is_not_detected() {
         assert_eq!(run(&s).safe_reason, None, "seed {seed}");
     }
 }
+
+#[test]
+fn every_axis_reaches_its_own_target() {
+    for seed in 0..SEEDS {
+        let r = run(&Scenario::nominal("axes", seed));
+        for (i, err) in r.axis_errors.iter().enumerate() {
+            assert!(*err <= 10e-6, "seed {seed}, axis {i}: {:.2} µm", err * 1e6);
+        }
+    }
+}
+
+/// Faults go to the depth axis; x and y must be unaffected.
+#[test]
+fn depth_fault_is_reported_on_the_depth_axis() {
+    let s = Scenario::nominal("stall", 0).with_fault(Fault::MotorStall { start_ms: 100 });
+    let r = run(&s);
+    assert_eq!(r.safe_axis, Some(2));
+    assert!(r.axis_errors[0] <= 10e-6 && r.axis_errors[1] <= 10e-6);
+}
