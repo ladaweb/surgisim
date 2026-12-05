@@ -9,6 +9,8 @@ pub enum SafeReason {
     Stall,
     /// The measured position left the allowed window.
     OutOfBounds,
+    /// The reading moved farther than the axis physically could.
+    ImplausibleJump,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +33,10 @@ pub struct ControllerParams {
     /// Allowed measured position range, m.
     pub min_pos: f64,
     pub max_pos: f64,
+    /// Fastest motion between readings that is still believable, m/s.
+    pub max_plausible_speed: f64,
+    /// Extra allowance for encoder noise and quantization, m.
+    pub jump_margin: f64,
 }
 
 impl Default for ControllerParams {
@@ -46,6 +52,8 @@ impl Default for ControllerParams {
             stall_min_error: 50e-6,
             min_pos: -0.0005,
             max_pos: 0.0105,
+            max_plausible_speed: 0.050, // 50 mm/s
+            jump_margin: 10e-6,
         }
     }
 }
@@ -118,6 +126,18 @@ impl Controller {
         if pos < self.params.min_pos || pos > self.params.max_pos {
             self.enter_safe(SafeReason::OutOfBounds);
             return 0.0;
+        }
+        //Feature: before trusting a new reading, the robot now asks: could I really have moved that far since last time? if not it stops
+        // Plausibility: could the axis really have moved this far?
+        if let Some(prev) = self.last_pos {
+            //only if we have prev position call it prev
+            let elapsed = f64::from(ticks_since_last) * dt; //time since the last good reading
+            let allowed = self.params.max_plausible_speed * elapsed + self.params.jump_margin; //the farthest we believe the axis could have moved
+            if (pos - prev).abs() > allowed {
+                //if moved further - stop
+                self.enter_safe(SafeReason::ImplausibleJump);
+                return 0.0;
+            }
         }
 
         let vel = match self.last_pos {

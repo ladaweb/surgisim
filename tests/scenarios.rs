@@ -97,3 +97,38 @@ fn encoder_jump_out_of_range_goes_safe() {
         );
     }
 }
+
+#[test]
+fn encoder_jump_inside_range_goes_safe() {
+    for offset_m in [-0.002, -0.0005, 0.0005, 0.002] {
+        for seed in 0..SEEDS {
+            let s = Scenario::nominal("small_jump", seed).with_fault(Fault::EncoderJump {
+                start_ms: 300,
+                offset_m,
+            });
+            let r = run(&s);
+            assert_eq!(
+                r.safe_reason,
+                Some(SafeReason::ImplausibleJump),
+                "seed {seed}, offset {offset_m}"
+            );
+            assert!(
+                r.detection_latency_ms.unwrap() <= 10,
+                "seed {seed}: {:?}",
+                r
+            );
+        }
+    }
+}
+
+/// Documents the limit of the check: a jump this small looks like real motion.
+#[test]
+fn tiny_encoder_jump_is_not_detected() {
+    for seed in 0..SEEDS {
+        let s = Scenario::nominal("tiny_jump", seed).with_fault(Fault::EncoderJump {
+            start_ms: 300,
+            offset_m: 20e-6,
+        });
+        assert_eq!(run(&s).safe_reason, None, "seed {seed}");
+    }
+}

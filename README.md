@@ -9,7 +9,7 @@ The robot software runs against simulated hardware on a simulated clock with see
 - **Axis physics:** moving mass, viscous damping, motor force limit, hard travel stops (10 mm of travel).
 - **Encoder:** 1 µm resolution, 0.5 µm Gaussian noise, 2-tick latency, and lost samples.
 - **Controller:** PD position control on a speed-limited setpoint (10 mm/s insertion), running at 1 kHz.
-- **Safety supervisor:** latches into a safe state (zero command) on encoder loss, motor stall, or an out-of-range reading.
+- **Safety supervisor:** latches into a safe state (zero command) on encoder loss, motor stall, an out-of-range reading, or a physically implausible jump between readings.
 
 ## Faults it injects
 
@@ -18,7 +18,7 @@ The robot software runs against simulated hardware on a simulated clock with see
 | Brief encoder dropout (3 ms) | Ride through it and still reach the target |
 | Long encoder dropout (100 ms) | Go safe within 10 ms |
 | Motor stall | Go safe within 100 ms |
-| Encoder jump (slipped coupling) | Go safe within 10 ms |
+| Encoder jump (slipped coupling), 0.5 mm or more | Go safe within 10 ms |
 
 ## Current results (1,000 runs, 200 seeds × 5 scenarios)
 
@@ -35,7 +35,7 @@ Nominal runs finish within 0.72 µm of the target with at most 1.01 µm of overs
 ## Run it
 
 ```bash
-cargo test                        # 7 tests, including determinism
+cargo test                        # 10 tests, including determinism
 cargo run --release -- 200 > runs.csv   # 200 seeds per scenario, CSV out
 ```
 
