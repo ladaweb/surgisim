@@ -58,10 +58,10 @@ impl Default for ControllerParams {
 #[derive(Debug, Clone)]
 pub struct Controller {
     pub params: ControllerParams,
-    target: f64,
-    setpoint: Option<f64>,
+    target: f64,           //where we want to end up
+    setpoint: Option<f64>, //where we want to be right now
     last_pos: Option<f64>,
-    missed: u32,
+    missed: u32,                    //how many readings in a row never arrived
     history: VecDeque<(f64, bool)>, // (measured position, motor pushing)
     safe: Option<SafeReason>,
 }
@@ -95,19 +95,23 @@ impl Controller {
             return 0.0;
         }
 
-        let pos = match reading {
+        let (pos, ticks_since_last) = match reading {
+            //look at the reading and call it pos
             Some(p) => {
-                self.missed = 0;
-                p
+                //if there is number inside, call it p
+                let ticks = self.missed + 1; //ticks since the last good reading, saved before the reset
+                self.missed = 0; //reset the count of lost readings, we only care about losses in a row
+                (p, ticks) // so  pos = p
             }
             None => {
+                //reading lost
                 self.missed += 1;
                 if self.missed > self.params.max_missed_samples {
-                    self.enter_safe(SafeReason::EncoderLost);
+                    //have we lost too many in a row? (if more than 5)
+                    self.enter_safe(SafeReason::EncoderLost); //giving up and why
                     return 0.0;
                 }
-                // Hold the last command direction gently: coast with zero.
-                return 0.0;
+                return 0.0; //dont push this tick
             }
         };
 
@@ -117,15 +121,16 @@ impl Controller {
         }
 
         let vel = match self.last_pos {
-            Some(prev) => (pos - prev) / dt,
-            None => 0.0,
+            //velocity.
+            Some(prev) => (pos - prev) / (f64::from(ticks_since_last) * dt), //if remember previous pos, call it prev
+            None => 0.0, // if not, assume we are not moving
         };
-        self.last_pos = Some(pos);
+        self.last_pos = Some(pos); //remember this pos for next time
 
         // Ramp the setpoint toward the target at the speed limit.
         let sp = self.setpoint.get_or_insert(pos);
         let step = self.params.max_speed * dt;
-        *sp += (self.target - *sp).clamp(-step, step);
+        *sp += (self.target - *sp).clamp(-step, step); //how far is left; limit that to at most one step; move the setpoint by that amount
         let err = *sp - pos;
         let raw = self.params.kp * err - self.params.kd * vel;
         let u = raw.clamp(-self.params.max_command, self.params.max_command);
@@ -149,5 +154,31 @@ impl Controller {
         }
 
         u
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn velocity_is_correct_after_lost_samples() {
+        // With kp = 0 the command is just -kd * velocity.
+        let params = ControllerParams {
+            kp: 0.0,
+            ..ControllerParams::default()
+        };
+        let kd = params.kd;
+        let mut ctrl = Controller::new(params, 0.005);
+        let dt = 0.001;
+
+        // Moving at 10 mm/s, then three samples are lost.
+        ctrl.update(Some(0.001_000), dt);
+        for _ in 0..3 {
+            ctrl.update(None, dt);
+        }
+        let u = ctrl.update(Some(0.001_040), dt);
+
+        assert!((u - (-kd * 0.010)).abs() < 1e-9, "command {u}");
     }
 }
