@@ -1,0 +1,820 @@
+<!--
+  surgisim: 3-axis surgical thread-insertion robot (visual model)
+  Independent project; not affiliated with any company.
+
+  Drag this file into the MuJoCo viewer (python -m mujoco.viewer).
+  - Control panel (right): x_servo, y_servo, depth_servo drive the head.
+  - Camera menu: "hero", "closeup", "head_cam" (the robot's own view).
+  - Units are meters. The Rust simulator (surgisim) computes the motion;
+    this model only draws it (see viz/playback.py).
+  - Assets (cortex, skull window, scalp, drape, dura, vessels) are generated
+    by gen_assets.py; do not edit the GENERATED block by hand.
+
+  Playback hooks:
+  - geom "status_light": green when running, set red on a safety stop.
+  - geoms "thread_1".."thread_8": hidden until that target is inserted.
+  - joint "brain_motion": small vertical pulsation of the brain surface.
+-->
+<mujoco model="surgisim_insertion_robot">
+  <compiler angle="degree" autolimits="true" meshdir="assets" texturedir="assets"/>
+  <option timestep="0.001" gravity="0 0 -9.81"/>
+
+  <visual>
+    <global offwidth="3840" offheight="2160" azimuth="140" elevation="-18" fovy="40"/>
+    <quality shadowsize="8192" offsamples="8"/>
+    <headlight ambient="0.09 0.09 0.10" diffuse="0.06 0.06 0.06" specular="0.02 0.02 0.02"/>
+    <map znear="0.002" zfar="20" haze="0.0"/>
+    <rgba haze="0.02 0.025 0.03 1"/>
+  </visual>
+
+  <asset>
+    <texture name="sky" type="skybox" builtin="gradient" rgb1="0.11 0.14 0.18" rgb2="0.012 0.016 0.02" width="800" height="800"/>
+    <material name="floor" rgba="0.075 0.085 0.095 1" reflectance="0.30" specular="0.5" shininess="0.5"/>
+
+    <material name="white" rgba="0.86 0.87 0.89 1" specular="0.35" shininess="0.6"/>
+    <material name="offwhite" rgba="0.74 0.76 0.79 1" specular="0.3" shininess="0.5"/>
+    <material name="graphite" rgba="0.16 0.17 0.19 1" specular="0.4" shininess="0.5"/>
+    <material name="rail" rgba="0.56 0.59 0.63 1" specular="0.9" shininess="0.9" reflectance="0.1"/>
+    <material name="steel" rgba="0.62 0.64 0.67 1" specular="0.7" shininess="0.8" reflectance="0.15"/>
+    <material name="glass" rgba="0.05 0.06 0.08 1" specular="1" shininess="1" reflectance="0.3"/>
+    <material name="led" rgba="0.85 0.93 1.0 1" emission="1.2"/>
+    <material name="status_ok" rgba="0.15 0.85 0.45 1" emission="1.0"/>
+    <material name="accent" rgba="0.12 0.45 0.85 1" specular="0.5"/>
+
+    <!-- Patient anatomy (meshes and textures made by gen_assets.py) -->
+    <texture name="bone_t" type="2d" file="bone_tex.png"/>
+    <texture name="skin_t" type="2d" file="skin_tex.png"/>
+    <texture name="drape_t" type="2d" file="drape_tex.png"/>
+    <texture name="brain_tex" type="2d" file="brain_texture.png"/>
+    <material name="bone" texture="bone_t" specular="0.30" shininess="0.45"/>
+    <material name="skin" texture="skin_t" specular="0.40" shininess="0.55"/>
+    <material name="drape" texture="drape_t" specular="0.06" shininess="0.1"/>
+    <material name="drape_flat" rgba="0.07 0.15 0.18 1" specular="0.05" shininess="0.1"/>
+    <material name="dura" rgba="0.82 0.68 0.64 1" specular="0.55" shininess="0.7"/>
+    <material name="pad" rgba="0.19 0.21 0.24 1" specular="0.2"/>
+    <material name="brain" texture="brain_tex" specular="0.70" shininess="0.85" reflectance="0.04"/>
+    <material name="artery" rgba="0.82 0.07 0.07 1" specular="0.9" shininess="0.9"/>
+    <material name="vein" rgba="0.34 0.07 0.25 1" specular="0.8" shininess="0.85"/>
+    <material name="thread" rgba="0.55 0.85 0.95 1" emission="0.35"/>
+    <material name="implant" rgba="0.80 0.82 0.85 1" specular="0.5" shininess="0.7"/>
+    <material name="implant_cap" rgba="0.20 0.22 0.25 1" specular="0.7" shininess="0.8"/>
+    <material name="lamp" rgba="1 0.98 0.94 1" emission="1.6"/>
+
+    <mesh name="brain_mesh" file="brain_surface.obj"/>
+    <mesh name="bone_mesh" file="bone.obj" inertia="shell"/>
+    <mesh name="scalp_mesh" file="scalp.obj" inertia="shell"/>
+    <mesh name="drape_mesh" file="drape.obj" inertia="shell"/>
+    <mesh name="dura_mesh" file="dura.obj" inertia="shell"/>
+  </asset>
+
+  <default>
+    <geom contype="0" conaffinity="0"/>
+    <joint type="slide" damping="60" armature="0.01"/>
+    <default class="thread">
+      <geom type="cylinder" size="0.0003" material="thread" mass="0"/>
+    </default>
+    <default class="tail">
+      <geom type="capsule" size="0.00013" material="thread" mass="0" castshadow="false"/>
+    </default>
+    <default class="target">
+      <site type="sphere" size="0.00055" rgba="0.25 0.95 0.45 0.9"/>
+    </default>
+  </default>
+
+  <worldbody>
+    <!-- Lighting: a dark operating room lit by the surgical lamp, with a cool rim light.
+         The robot head carries its own LED ring light (inside insertion_head). -->
+    <light name="surgical_spot" mode="fixed" pos="0.31 0.225 0.83" dir="-0.31 -0.225 -0.76" diffuse="0.95 0.90 0.82" specular="0.8 0.8 0.8" cutoff="28" exponent="40" castshadow="true"/>
+    <light name="fill" pos="0.8 -0.9 1.6" dir="-0.5 0.55 -1" diffuse="0.34 0.36 0.40" specular="0.03 0.03 0.03" castshadow="false"/>
+    <!-- Low side light on the window: rakes across the folds so sulci and vessels cast real shadows -->
+    <light name="rake" mode="fixed" pos="-0.28 -0.22 0.150" dir="0.28 0.22 -0.081" diffuse="0.50 0.46 0.42" specular="0.8 0.8 0.8" cutoff="9" exponent="4" castshadow="true"/>
+    <light name="robot_key" pos="0.55 -0.50 0.75" dir="-0.55 0.50 -0.45" diffuse="0.75 0.78 0.84" specular="0.9 0.92 0.95" cutoff="26" exponent="18" castshadow="false"/>
+    <light name="rim" pos="-0.6 0.8 0.6" dir="0.6 -0.8 -0.35" diffuse="0.30 0.36 0.44" specular="0.55 0.60 0.66" castshadow="false"/>
+
+    <geom name="floor" type="plane" pos="0 0 -0.62" size="3 3 0.01" material="floor"/>
+
+    <!-- ===== Operating table ===== -->
+    <geom name="table_pad" type="box" pos="0 0.08 -0.02" size="0.20 0.46 0.02" material="drape_flat"/>
+    <geom name="drape_side_l" type="box" pos="-0.205 0.08 -0.09" size="0.004 0.46 0.07" material="drape_flat"/>
+    <geom name="drape_side_r" type="box" pos="0.205 0.08 -0.09" size="0.004 0.46 0.07" material="drape_flat"/>
+    <geom name="table_frame" type="box" pos="0 0.08 -0.05" size="0.198 0.465 0.012" material="steel"/>
+    <geom name="column" type="box" pos="0 0.08 -0.34" size="0.075 0.13 0.27" material="offwhite"/>
+    <geom name="column_band" type="box" pos="0 0.08 -0.12" size="0.077 0.132 0.012" material="graphite"/>
+    <geom name="table_base" type="box" pos="0 0.08 -0.605" size="0.22 0.34 0.015" material="graphite"/>
+
+    <!-- ===== Head holder (horseshoe) ===== -->
+    <geom name="holder_plate" type="box" pos="0 0 0.003" size="0.10 0.10 0.003" material="graphite"/>
+    <geom name="holder_arc_1" type="capsule" fromto="-0.085 0.03 0.02  -0.070 -0.060 0.02" size="0.010" material="steel"/>
+    <geom name="holder_arc_2" type="capsule" fromto="-0.070 -0.060 0.02  0.000 -0.092 0.02" size="0.010" material="steel"/>
+    <geom name="holder_arc_3" type="capsule" fromto="0.000 -0.092 0.02  0.070 -0.060 0.02" size="0.010" material="steel"/>
+    <geom name="holder_arc_4" type="capsule" fromto="0.070 -0.060 0.02  0.085 0.03 0.02" size="0.010" material="steel"/>
+    <geom name="holder_pin_l" type="capsule" fromto="-0.085 0.0 0.02  -0.070 0.0 0.04" size="0.004" material="steel"/>
+    <geom name="holder_pin_r" type="capsule" fromto="0.085 0.0 0.02  0.070 0.0 0.04" size="0.004" material="steel"/>
+
+    <!-- ===== Patient: skull window, scalp edge, sterile drape, dura lip ===== -->
+    <geom name="bone" type="mesh" mesh="bone_mesh" material="bone"/>
+    <geom name="scalp" type="mesh" mesh="scalp_mesh" material="skin"/>
+    <geom name="drape" type="mesh" mesh="drape_mesh" material="drape"/>
+    <geom name="dura" type="mesh" mesh="dura_mesh" material="dura"/>
+
+    <!-- Brain surface in the window. Moves slightly with heartbeat/breathing. -->
+    <body name="brain" pos="0 0 0.06619">
+      <joint name="brain_motion" axis="0 0 1" range="-0.001 0.001" stiffness="400" damping="5"/>
+      <geom name="brain_surface" type="mesh" mesh="brain_mesh" material="brain" mass="0.01"/>
+
+      <!-- GENERATED:BEGIN (by gen_brain.py; do not edit by hand) -->
+      <geom name="vessel_0_0" type="capsule" fromto="-0.02046 0.00486 0.00142  -0.01974 0.00465 0.00229" size="0.00027" material="vein"/>
+      <geom name="vessel_0_1" type="capsule" fromto="-0.01974 0.00465 0.00229  -0.01889 0.00439 0.00263" size="0.00027" material="vein"/>
+      <geom name="vessel_0_2" type="capsule" fromto="-0.01889 0.00439 0.00263  -0.01794 0.00413 0.00285" size="0.00027" material="vein"/>
+      <geom name="vessel_0_3" type="capsule" fromto="-0.01794 0.00413 0.00285  -0.01693 0.00387 0.00336" size="0.00026" material="vein"/>
+      <geom name="vessel_0_4" type="capsule" fromto="-0.01693 0.00387 0.00336  -0.01591 0.00366 0.00383" size="0.00026" material="vein"/>
+      <geom name="vessel_0_5" type="capsule" fromto="-0.01591 0.00366 0.00383  -0.01492 0.00353 0.00414" size="0.00026" material="vein"/>
+      <geom name="vessel_0_6" type="capsule" fromto="-0.01492 0.00353 0.00414  -0.01400 0.00350 0.00437" size="0.00026" material="vein"/>
+      <geom name="vessel_0_7" type="capsule" fromto="-0.01400 0.00350 0.00437  -0.01312 0.00361 0.00463" size="0.00026" material="vein"/>
+      <geom name="vessel_0_8" type="capsule" fromto="-0.01312 0.00361 0.00463  -0.01225 0.00386 0.00485" size="0.00026" material="vein"/>
+      <geom name="vessel_0_9" type="capsule" fromto="-0.01225 0.00386 0.00485  -0.01137 0.00419 0.00489" size="0.00025" material="vein"/>
+      <geom name="vessel_0_10" type="capsule" fromto="-0.01137 0.00419 0.00489  -0.01050 0.00456 0.00471" size="0.00025" material="vein"/>
+      <geom name="vessel_0_11" type="capsule" fromto="-0.01050 0.00456 0.00471  -0.00962 0.00493 0.00453" size="0.00025" material="vein"/>
+      <geom name="vessel_0_12" type="capsule" fromto="-0.00962 0.00493 0.00453  -0.00875 0.00523 0.00463" size="0.00025" material="vein"/>
+      <geom name="vessel_0_13" type="capsule" fromto="-0.00875 0.00523 0.00462  -0.00787 0.00544 0.00528" size="0.00025" material="vein"/>
+      <geom name="vessel_0_14" type="capsule" fromto="-0.00787 0.00544 0.00528  -0.00700 0.00550 0.00530" size="0.00025" material="vein"/>
+      <geom name="vessel_0_15" type="capsule" fromto="-0.00700 0.00550 0.00530  -0.00613 0.00540 0.00580" size="0.00024" material="vein"/>
+      <geom name="vessel_0_16" type="capsule" fromto="-0.00613 0.00540 0.00580  -0.00525 0.00519 0.00541" size="0.00024" material="vein"/>
+      <geom name="vessel_0_17" type="capsule" fromto="-0.00525 0.00519 0.00541  -0.00438 0.00489 0.00591" size="0.00024" material="vein"/>
+      <geom name="vessel_0_18" type="capsule" fromto="-0.00438 0.00489 0.00591  -0.00350 0.00453 0.00636" size="0.00024" material="vein"/>
+      <geom name="vessel_0_19" type="capsule" fromto="-0.00350 0.00453 0.00636  -0.00262 0.00414 0.00646" size="0.00024" material="vein"/>
+      <geom name="vessel_0_20" type="capsule" fromto="-0.00262 0.00414 0.00646  -0.00175 0.00373 0.00649" size="0.00024" material="vein"/>
+      <geom name="vessel_0_21" type="capsule" fromto="-0.00175 0.00373 0.00649  -0.00087 0.00334 0.00640" size="0.00023" material="vein"/>
+      <geom name="vessel_0_22" type="capsule" fromto="-0.00087 0.00334 0.00640  0.00000 0.00300 0.00635" size="0.00023" material="vein"/>
+      <geom name="vessel_0_23" type="capsule" fromto="0.00000 0.00300 0.00635  0.00088 0.00265 0.00625" size="0.00023" material="vein"/>
+      <geom name="vessel_0_24" type="capsule" fromto="0.00088 0.00265 0.00625  0.00175 0.00226 0.00634" size="0.00023" material="vein"/>
+      <geom name="vessel_0_25" type="capsule" fromto="0.00175 0.00226 0.00634  0.00263 0.00184 0.00636" size="0.00023" material="vein"/>
+      <geom name="vessel_0_26" type="capsule" fromto="0.00263 0.00184 0.00636  0.00350 0.00144 0.00629" size="0.00022" material="vein"/>
+      <geom name="vessel_0_27" type="capsule" fromto="0.00350 0.00144 0.00629  0.00438 0.00107 0.00624" size="0.00022" material="vein"/>
+      <geom name="vessel_0_28" type="capsule" fromto="0.00438 0.00107 0.00624  0.00525 0.00077 0.00606" size="0.00022" material="vein"/>
+      <geom name="vessel_0_29" type="capsule" fromto="0.00525 0.00077 0.00606  0.00612 0.00057 0.00635" size="0.00022" material="vein"/>
+      <geom name="vessel_0_30" type="capsule" fromto="0.00612 0.00057 0.00635  0.00700 0.00050 0.00605" size="0.00022" material="vein"/>
+      <geom name="vessel_0_31" type="capsule" fromto="0.00700 0.00050 0.00605  0.00788 0.00060 0.00616" size="0.00022" material="vein"/>
+      <geom name="vessel_0_32" type="capsule" fromto="0.00788 0.00060 0.00616  0.00875 0.00087 0.00602" size="0.00021" material="vein"/>
+      <geom name="vessel_0_33" type="capsule" fromto="0.00875 0.00087 0.00602  0.00962 0.00125 0.00547" size="0.00021" material="vein"/>
+      <geom name="vessel_0_34" type="capsule" fromto="0.00962 0.00125 0.00547  0.01050 0.00169 0.00518" size="0.00021" material="vein"/>
+      <geom name="vessel_0_35" type="capsule" fromto="0.01050 0.00169 0.00518  0.01137 0.00214 0.00501" size="0.00021" material="vein"/>
+      <geom name="vessel_0_36" type="capsule" fromto="0.01137 0.00214 0.00501  0.01225 0.00254 0.00464" size="0.00021" material="vein"/>
+      <geom name="vessel_0_37" type="capsule" fromto="0.01225 0.00254 0.00464  0.01312 0.00284 0.00487" size="0.00021" material="vein"/>
+      <geom name="vessel_0_38" type="capsule" fromto="0.01312 0.00284 0.00487  0.01400 0.00300 0.00483" size="0.00020" material="vein"/>
+      <geom name="vessel_0_39" type="capsule" fromto="0.01400 0.00300 0.00483  0.01492 0.00299 0.00459" size="0.00020" material="vein"/>
+      <geom name="vessel_0_40" type="capsule" fromto="0.01492 0.00299 0.00459  0.01591 0.00287 0.00433" size="0.00020" material="vein"/>
+      <geom name="vessel_0_41" type="capsule" fromto="0.01591 0.00287 0.00433  0.01693 0.00266 0.00387" size="0.00020" material="vein"/>
+      <geom name="vessel_0_42" type="capsule" fromto="0.01693 0.00266 0.00387  0.01794 0.00241 0.00334" size="0.00020" material="vein"/>
+      <geom name="vessel_0_43" type="capsule" fromto="0.01794 0.00241 0.00334  0.01889 0.00213 0.00291" size="0.00020" material="vein"/>
+      <geom name="vessel_0_44" type="capsule" fromto="0.01889 0.00213 0.00291  0.01974 0.00186 0.00228" size="0.00019" material="vein"/>
+      <geom name="vessel_0_45" type="capsule" fromto="0.01974 0.00186 0.00228  0.02046 0.00164 0.00176" size="0.00019" material="vein"/>
+      <geom name="vessel_0_46" type="capsule" fromto="0.02046 0.00164 0.00176  0.02100 0.00150 0.00146" size="0.00019" material="vein"/>
+      <geom name="vessel_1_0" type="capsule" fromto="-0.00150 0.00400 0.00643  -0.00168 0.00443 0.00645" size="0.00015" material="artery"/>
+      <geom name="vessel_1_1" type="capsule" fromto="-0.00168 0.00443 0.00645  -0.00194 0.00501 0.00642" size="0.00015" material="artery"/>
+      <geom name="vessel_1_2" type="capsule" fromto="-0.00194 0.00501 0.00642  -0.00226 0.00570 0.00628" size="0.00014" material="artery"/>
+      <geom name="vessel_1_3" type="capsule" fromto="-0.00226 0.00570 0.00628  -0.00259 0.00647 0.00610" size="0.00014" material="artery"/>
+      <geom name="vessel_1_4" type="capsule" fromto="-0.00259 0.00647 0.00610  -0.00292 0.00727 0.00536" size="0.00014" material="artery"/>
+      <geom name="vessel_1_5" type="capsule" fromto="-0.00292 0.00727 0.00536  -0.00320 0.00807 0.00514" size="0.00014" material="artery"/>
+      <geom name="vessel_1_6" type="capsule" fromto="-0.00320 0.00807 0.00514  -0.00340 0.00882 0.00513" size="0.00013" material="artery"/>
+      <geom name="vessel_1_7" type="capsule" fromto="-0.00340 0.00882 0.00513  -0.00350 0.00950 0.00507" size="0.00013" material="artery"/>
+      <geom name="vessel_1_8" type="capsule" fromto="-0.00350 0.00950 0.00507  -0.00349 0.01010 0.00474" size="0.00013" material="artery"/>
+      <geom name="vessel_1_9" type="capsule" fromto="-0.00349 0.01010 0.00474  -0.00342 0.01066 0.00461" size="0.00013" material="artery"/>
+      <geom name="vessel_1_10" type="capsule" fromto="-0.00342 0.01066 0.00461  -0.00328 0.01119 0.00459" size="0.00012" material="artery"/>
+      <geom name="vessel_1_11" type="capsule" fromto="-0.00328 0.01119 0.00459  -0.00309 0.01172 0.00467" size="0.00012" material="artery"/>
+      <geom name="vessel_1_12" type="capsule" fromto="-0.00309 0.01172 0.00466  -0.00286 0.01225 0.00487" size="0.00012" material="artery"/>
+      <geom name="vessel_1_13" type="capsule" fromto="-0.00286 0.01225 0.00486  -0.00260 0.01279 0.00485" size="0.00012" material="artery"/>
+      <geom name="vessel_1_14" type="capsule" fromto="-0.00260 0.01279 0.00485  -0.00231 0.01337 0.00465" size="0.00011" material="artery"/>
+      <geom name="vessel_1_15" type="capsule" fromto="-0.00231 0.01337 0.00465  -0.00200 0.01400 0.00469" size="0.00011" material="artery"/>
+      <geom name="vessel_1_16" type="capsule" fromto="-0.00200 0.01400 0.00469  -0.00163 0.01472 0.00480" size="0.00011" material="artery"/>
+      <geom name="vessel_1_17" type="capsule" fromto="-0.00163 0.01472 0.00480  -0.00118 0.01554 0.00457" size="0.00011" material="artery"/>
+      <geom name="vessel_1_18" type="capsule" fromto="-0.00118 0.01554 0.00457  -0.00068 0.01640 0.00366" size="0.00010" material="artery"/>
+      <geom name="vessel_1_19" type="capsule" fromto="-0.00068 0.01640 0.00366  -0.00016 0.01728 0.00335" size="0.00010" material="artery"/>
+      <geom name="vessel_1_20" type="capsule" fromto="-0.00016 0.01728 0.00335  0.00036 0.01812 0.00352" size="0.00010" material="artery"/>
+      <geom name="vessel_1_21" type="capsule" fromto="0.00036 0.01812 0.00352  0.00082 0.01889 0.00275" size="0.00010" material="artery"/>
+      <geom name="vessel_1_22" type="capsule" fromto="0.00082 0.01889 0.00275  0.00122 0.01953 0.00270" size="0.00009" material="artery"/>
+      <geom name="vessel_1_23" type="capsule" fromto="0.00122 0.01953 0.00270  0.00150 0.02000 0.00237" size="0.00009" material="artery"/>
+      <geom name="vessel_2_0" type="capsule" fromto="0.00350 0.00200 0.00628  0.00374 0.00154 0.00620" size="0.00016" material="artery"/>
+      <geom name="vessel_2_1" type="capsule" fromto="0.00374 0.00154 0.00620  0.00406 0.00092 0.00629" size="0.00016" material="artery"/>
+      <geom name="vessel_2_2" type="capsule" fromto="0.00406 0.00092 0.00629  0.00445 0.00019 0.00635" size="0.00016" material="artery"/>
+      <geom name="vessel_2_3" type="capsule" fromto="0.00445 0.00019 0.00635  0.00487 -0.00062 0.00628" size="0.00015" material="artery"/>
+      <geom name="vessel_2_4" type="capsule" fromto="0.00487 -0.00062 0.00628  0.00532 -0.00149 0.00606" size="0.00015" material="artery"/>
+      <geom name="vessel_2_5" type="capsule" fromto="0.00532 -0.00149 0.00606  0.00575 -0.00236 0.00599" size="0.00015" material="artery"/>
+      <geom name="vessel_2_6" type="capsule" fromto="0.00575 -0.00236 0.00599  0.00615 -0.00321 0.00582" size="0.00015" material="artery"/>
+      <geom name="vessel_2_7" type="capsule" fromto="0.00615 -0.00321 0.00581  0.00650 -0.00400 0.00556" size="0.00014" material="artery"/>
+      <geom name="vessel_2_8" type="capsule" fromto="0.00650 -0.00400 0.00556  0.00683 -0.00475 0.00542" size="0.00014" material="artery"/>
+      <geom name="vessel_2_9" type="capsule" fromto="0.00683 -0.00475 0.00542  0.00718 -0.00550 0.00474" size="0.00014" material="artery"/>
+      <geom name="vessel_2_10" type="capsule" fromto="0.00718 -0.00550 0.00474  0.00752 -0.00625 0.00451" size="0.00014" material="artery"/>
+      <geom name="vessel_2_11" type="capsule" fromto="0.00752 -0.00625 0.00451  0.00784 -0.00700 0.00464" size="0.00014" material="artery"/>
+      <geom name="vessel_2_12" type="capsule" fromto="0.00784 -0.00700 0.00463  0.00812 -0.00775 0.00528" size="0.00013" material="artery"/>
+      <geom name="vessel_2_13" type="capsule" fromto="0.00812 -0.00775 0.00527  0.00834 -0.00850 0.00507" size="0.00013" material="artery"/>
+      <geom name="vessel_2_14" type="capsule" fromto="0.00834 -0.00850 0.00506  0.00847 -0.00925 0.00528" size="0.00013" material="artery"/>
+      <geom name="vessel_2_15" type="capsule" fromto="0.00847 -0.00925 0.00528  0.00850 -0.01000 0.00517" size="0.00013" material="artery"/>
+      <geom name="vessel_2_16" type="capsule" fromto="0.00850 -0.01000 0.00517  0.00840 -0.01076 0.00467" size="0.00012" material="artery"/>
+      <geom name="vessel_2_17" type="capsule" fromto="0.00840 -0.01076 0.00467  0.00819 -0.01154 0.00412" size="0.00012" material="artery"/>
+      <geom name="vessel_2_18" type="capsule" fromto="0.00819 -0.01154 0.00412  0.00789 -0.01232 0.00464" size="0.00012" material="artery"/>
+      <geom name="vessel_2_19" type="capsule" fromto="0.00789 -0.01232 0.00464  0.00753 -0.01309 0.00451" size="0.00012" material="artery"/>
+      <geom name="vessel_2_20" type="capsule" fromto="0.00753 -0.01309 0.00451  0.00714 -0.01386 0.00439" size="0.00011" material="artery"/>
+      <geom name="vessel_2_21" type="capsule" fromto="0.00714 -0.01386 0.00439  0.00673 -0.01461 0.00433" size="0.00011" material="artery"/>
+      <geom name="vessel_2_22" type="capsule" fromto="0.00673 -0.01461 0.00433  0.00634 -0.01532 0.00420" size="0.00011" material="artery"/>
+      <geom name="vessel_2_23" type="capsule" fromto="0.00634 -0.01532 0.00419  0.00600 -0.01600 0.00393" size="0.00011" material="artery"/>
+      <geom name="vessel_2_24" type="capsule" fromto="0.00600 -0.01600 0.00393  0.00567 -0.01667 0.00322" size="0.00011" material="artery"/>
+      <geom name="vessel_2_25" type="capsule" fromto="0.00567 -0.01667 0.00322  0.00532 -0.01734 0.00290" size="0.00010" material="artery"/>
+      <geom name="vessel_2_26" type="capsule" fromto="0.00532 -0.01734 0.00290  0.00495 -0.01800 0.00267" size="0.00010" material="artery"/>
+      <geom name="vessel_2_27" type="capsule" fromto="0.00495 -0.01800 0.00267  0.00459 -0.01862 0.00273" size="0.00010" material="artery"/>
+      <geom name="vessel_2_28" type="capsule" fromto="0.00459 -0.01862 0.00273  0.00425 -0.01921 0.00243" size="0.00010" material="artery"/>
+      <geom name="vessel_2_29" type="capsule" fromto="0.00425 -0.01921 0.00243  0.00395 -0.01973 0.00193" size="0.00009" material="artery"/>
+      <geom name="vessel_2_30" type="capsule" fromto="0.00395 -0.01973 0.00193  0.00369 -0.02016 0.00164" size="0.00009" material="artery"/>
+      <geom name="vessel_2_31" type="capsule" fromto="0.00369 -0.02016 0.00164  0.00350 -0.02050 0.00142" size="0.00009" material="artery"/>
+      <geom name="vessel_3_0" type="capsule" fromto="-0.01200 0.00420 0.00526  -0.01218 0.00372 0.00485" size="0.00020" material="vein"/>
+      <geom name="vessel_3_1" type="capsule" fromto="-0.01218 0.00372 0.00485  -0.01244 0.00308 0.00522" size="0.00020" material="vein"/>
+      <geom name="vessel_3_2" type="capsule" fromto="-0.01244 0.00308 0.00522  -0.01276 0.00232 0.00517" size="0.00019" material="vein"/>
+      <geom name="vessel_3_3" type="capsule" fromto="-0.01276 0.00232 0.00517  -0.01309 0.00148 0.00508" size="0.00019" material="vein"/>
+      <geom name="vessel_3_4" type="capsule" fromto="-0.01309 0.00148 0.00508  -0.01342 0.00058 0.00485" size="0.00019" material="vein"/>
+      <geom name="vessel_3_5" type="capsule" fromto="-0.01342 0.00058 0.00485  -0.01370 -0.00032 0.00462" size="0.00018" material="vein"/>
+      <geom name="vessel_3_6" type="capsule" fromto="-0.01370 -0.00032 0.00462  -0.01390 -0.00119 0.00504" size="0.00018" material="vein"/>
+      <geom name="vessel_3_7" type="capsule" fromto="-0.01390 -0.00119 0.00504  -0.01400 -0.00200 0.00488" size="0.00018" material="vein"/>
+      <geom name="vessel_3_8" type="capsule" fromto="-0.01400 -0.00200 0.00488  -0.01395 -0.00276 0.00418" size="0.00018" material="vein"/>
+      <geom name="vessel_3_9" type="capsule" fromto="-0.01395 -0.00276 0.00418  -0.01378 -0.00351 0.00416" size="0.00017" material="vein"/>
+      <geom name="vessel_3_10" type="capsule" fromto="-0.01378 -0.00351 0.00416  -0.01352 -0.00426 0.00451" size="0.00017" material="vein"/>
+      <geom name="vessel_3_11" type="capsule" fromto="-0.01352 -0.00426 0.00451  -0.01322 -0.00501 0.00476" size="0.00017" material="vein"/>
+      <geom name="vessel_3_12" type="capsule" fromto="-0.01322 -0.00501 0.00476  -0.01292 -0.00576 0.00478" size="0.00016" material="vein"/>
+      <geom name="vessel_3_13" type="capsule" fromto="-0.01292 -0.00576 0.00478  -0.01268 -0.00650 0.00460" size="0.00016" material="vein"/>
+      <geom name="vessel_3_14" type="capsule" fromto="-0.01268 -0.00650 0.00460  -0.01252 -0.00725 0.00433" size="0.00016" material="vein"/>
+      <geom name="vessel_3_15" type="capsule" fromto="-0.01252 -0.00725 0.00433  -0.01250 -0.00800 0.00431" size="0.00015" material="vein"/>
+      <geom name="vessel_3_16" type="capsule" fromto="-0.01250 -0.00800 0.00431  -0.01264 -0.00879 0.00439" size="0.00015" material="vein"/>
+      <geom name="vessel_3_17" type="capsule" fromto="-0.01264 -0.00879 0.00439  -0.01290 -0.00964 0.00441" size="0.00015" material="vein"/>
+      <geom name="vessel_3_18" type="capsule" fromto="-0.01290 -0.00964 0.00441  -0.01325 -0.01051 0.00378" size="0.00015" material="vein"/>
+      <geom name="vessel_3_19" type="capsule" fromto="-0.01325 -0.01051 0.00378  -0.01366 -0.01137 0.00324" size="0.00014" material="vein"/>
+      <geom name="vessel_3_20" type="capsule" fromto="-0.01366 -0.01137 0.00324  -0.01407 -0.01219 0.00270" size="0.00014" material="vein"/>
+      <geom name="vessel_3_21" type="capsule" fromto="-0.01407 -0.01219 0.00270  -0.01446 -0.01292 0.00230" size="0.00014" material="vein"/>
+      <geom name="vessel_3_22" type="capsule" fromto="-0.01446 -0.01292 0.00230  -0.01478 -0.01354 0.00192" size="0.00013" material="vein"/>
+      <geom name="vessel_3_23" type="capsule" fromto="-0.01478 -0.01354 0.00192  -0.01500 -0.01400 0.00184" size="0.00013" material="vein"/>
+      <geom name="vessel_4_0" type="capsule" fromto="0.01100 0.00250 0.00510  0.01131 0.00292 0.00541" size="0.00012" material="artery"/>
+      <geom name="vessel_4_1" type="capsule" fromto="0.01131 0.00292 0.00541  0.01177 0.00348 0.00525" size="0.00012" material="artery"/>
+      <geom name="vessel_4_2" type="capsule" fromto="0.01177 0.00348 0.00524  0.01232 0.00414 0.00495" size="0.00012" material="artery"/>
+      <geom name="vessel_4_3" type="capsule" fromto="0.01232 0.00414 0.00495  0.01291 0.00487 0.00458" size="0.00011" material="artery"/>
+      <geom name="vessel_4_4" type="capsule" fromto="0.01291 0.00487 0.00458  0.01347 0.00566 0.00483" size="0.00011" material="artery"/>
+      <geom name="vessel_4_5" type="capsule" fromto="0.01347 0.00566 0.00483  0.01396 0.00646 0.00465" size="0.00011" material="artery"/>
+      <geom name="vessel_4_6" type="capsule" fromto="0.01396 0.00646 0.00465  0.01433 0.00725 0.00436" size="0.00011" material="artery"/>
+      <geom name="vessel_4_7" type="capsule" fromto="0.01433 0.00725 0.00436  0.01450 0.00800 0.00412" size="0.00010" material="artery"/>
+      <geom name="vessel_4_8" type="capsule" fromto="0.01450 0.00800 0.00412  0.01444 0.00875 0.00398" size="0.00010" material="artery"/>
+      <geom name="vessel_4_9" type="capsule" fromto="0.01444 0.00875 0.00398  0.01419 0.00956 0.00386" size="0.00010" material="artery"/>
+      <geom name="vessel_4_10" type="capsule" fromto="0.01419 0.00956 0.00386  0.01380 0.01039 0.00387" size="0.00010" material="artery"/>
+      <geom name="vessel_4_11" type="capsule" fromto="0.01380 0.01039 0.00387  0.01334 0.01122 0.00362" size="0.00010" material="artery"/>
+      <geom name="vessel_4_12" type="capsule" fromto="0.01334 0.01122 0.00362  0.01287 0.01202 0.00361" size="0.00009" material="artery"/>
+      <geom name="vessel_4_13" type="capsule" fromto="0.01287 0.01202 0.00361  0.01245 0.01277 0.00342" size="0.00009" material="artery"/>
+      <geom name="vessel_4_14" type="capsule" fromto="0.01245 0.01277 0.00342  0.01214 0.01344 0.00325" size="0.00009" material="artery"/>
+      <geom name="vessel_4_15" type="capsule" fromto="0.01214 0.01344 0.00325  0.01200 0.01400 0.00345" size="0.00009" material="artery"/>
+      <geom name="vessel_4_16" type="capsule" fromto="0.01200 0.01400 0.00345  0.01205 0.01446 0.00325" size="0.00008" material="artery"/>
+      <geom name="vessel_4_17" type="capsule" fromto="0.01205 0.01446 0.00325  0.01223 0.01483 0.00305" size="0.00008" material="artery"/>
+      <geom name="vessel_4_18" type="capsule" fromto="0.01223 0.01483 0.00305  0.01251 0.01513 0.00283" size="0.00008" material="artery"/>
+      <geom name="vessel_4_19" type="capsule" fromto="0.01251 0.01513 0.00283  0.01284 0.01537 0.00246" size="0.00008" material="artery"/>
+      <geom name="vessel_4_20" type="capsule" fromto="0.01284 0.01537 0.00246  0.01320 0.01557 0.00206" size="0.00007" material="artery"/>
+      <geom name="vessel_4_21" type="capsule" fromto="0.01320 0.01557 0.00206  0.01354 0.01573 0.00167" size="0.00007" material="artery"/>
+      <geom name="vessel_4_22" type="capsule" fromto="0.01354 0.01573 0.00167  0.01381 0.01587 0.00126" size="0.00007" material="artery"/>
+      <geom name="vessel_5_0" type="capsule" fromto="-0.00650 0.00480 0.00526  -0.00660 0.00520 0.00545" size="0.00011" material="artery"/>
+      <geom name="vessel_5_1" type="capsule" fromto="-0.00660 0.00520 0.00545  -0.00671 0.00574 0.00567" size="0.00011" material="artery"/>
+      <geom name="vessel_5_2" type="capsule" fromto="-0.00671 0.00574 0.00566  -0.00684 0.00638 0.00566" size="0.00010" material="artery"/>
+      <geom name="vessel_5_3" type="capsule" fromto="-0.00684 0.00638 0.00566  -0.00700 0.00709 0.00544" size="0.00010" material="artery"/>
+      <geom name="vessel_5_4" type="capsule" fromto="-0.00700 0.00709 0.00544  -0.00719 0.00784 0.00521" size="0.00010" material="artery"/>
+      <geom name="vessel_5_5" type="capsule" fromto="-0.00719 0.00784 0.00521  -0.00741 0.00859 0.00497" size="0.00010" material="artery"/>
+      <geom name="vessel_5_6" type="capsule" fromto="-0.00741 0.00859 0.00497  -0.00768 0.00932 0.00519" size="0.00009" material="artery"/>
+      <geom name="vessel_5_7" type="capsule" fromto="-0.00768 0.00932 0.00519  -0.00800 0.01000 0.00510" size="0.00009" material="artery"/>
+      <geom name="vessel_5_8" type="capsule" fromto="-0.00800 0.01000 0.00510  -0.00841 0.01067 0.00427" size="0.00009" material="artery"/>
+      <geom name="vessel_5_9" type="capsule" fromto="-0.00841 0.01067 0.00427  -0.00892 0.01138 0.00379" size="0.00009" material="artery"/>
+      <geom name="vessel_5_10" type="capsule" fromto="-0.00892 0.01138 0.00379  -0.00949 0.01211 0.00350" size="0.00008" material="artery"/>
+      <geom name="vessel_5_11" type="capsule" fromto="-0.00949 0.01211 0.00349  -0.01009 0.01282 0.00368" size="0.00008" material="artery"/>
+      <geom name="vessel_5_12" type="capsule" fromto="-0.01009 0.01282 0.00368  -0.01068 0.01350 0.00398" size="0.00008" material="artery"/>
+      <geom name="vessel_5_13" type="capsule" fromto="-0.01068 0.01350 0.00398  -0.01122 0.01411 0.00363" size="0.00008" material="artery"/>
+      <geom name="vessel_5_14" type="capsule" fromto="-0.01122 0.01411 0.00363  -0.01167 0.01462 0.00338" size="0.00007" material="artery"/>
+      <geom name="vessel_5_15" type="capsule" fromto="-0.01167 0.01462 0.00338  -0.01200 0.01500 0.00309" size="0.00007" material="artery"/>
+      <!-- Planned insertion targets: flat gyral crowns, clear of vessels -->
+      <site name="target_1" class="target" pos="0.00208 0.00653 0.00621"/>
+      <site name="target_2" class="target" pos="0.00819 0.01186 0.00502"/>
+      <site name="target_3" class="target" pos="-0.00778 0.00142 0.00597"/>
+      <site name="target_4" class="target" pos="0.00033 0.00025 0.00653"/>
+      <site name="target_5" class="target" pos="0.01111 -0.00164 0.00537"/>
+      <site name="target_6" class="target" pos="-0.00412 -0.00689 0.00607"/>
+      <site name="target_7" class="target" pos="0.00111 -0.01134 0.00572"/>
+      <site name="target_8" class="target" pos="0.01387 -0.00527 0.00482"/>
+      <!-- Inserted threads: hidden (alpha 0) until playback reveals them -->
+      <geom name="thread_1" class="thread" fromto="0.00208 0.00653 0.00576  0.00226 0.00671 0.00826" rgba="0.55 0.85 0.95 0"/>
+      <geom name="thread_2" class="thread" fromto="0.00819 0.01186 0.00457  0.00837 0.01204 0.00707" rgba="0.55 0.85 0.95 0"/>
+      <geom name="thread_3" class="thread" fromto="-0.00778 0.00142 0.00552  -0.00760 0.00160 0.00802" rgba="0.55 0.85 0.95 0"/>
+      <geom name="thread_4" class="thread" fromto="0.00033 0.00025 0.00608  0.00051 0.00043 0.00858" rgba="0.55 0.85 0.95 0"/>
+      <geom name="thread_5" class="thread" fromto="0.01111 -0.00164 0.00492  0.01129 -0.00146 0.00742" rgba="0.55 0.85 0.95 0"/>
+      <geom name="thread_6" class="thread" fromto="-0.00412 -0.00689 0.00562  -0.00394 -0.00671 0.00812" rgba="0.55 0.85 0.95 0"/>
+      <geom name="thread_7" class="thread" fromto="0.00111 -0.01134 0.00527  0.00129 -0.01116 0.00777" rgba="0.55 0.85 0.95 0"/>
+      <geom name="thread_8" class="thread" fromto="0.01387 -0.00527 0.00437  0.01405 -0.00509 0.00687" rgba="0.55 0.85 0.95 0"/>
+      <!-- GENERATED:END -->
+      <!-- THREADS:BEGIN (by add_threads.py; do not edit by hand) -->
+      <geom name="implant" type="cylinder" pos="-0.02038 0.01771 0.00714" size="0.0042 0.0014" material="implant"/>
+      <geom name="implant_cap" type="cylinder" pos="-0.02038 0.01771 0.00854" size="0.00302 0.00015" material="implant_cap"/>
+      <geom name="tail_1_0" class="tail" fromto="0.00208 0.00653 0.00611  0.00167 0.00684 0.00627" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_1" class="tail" fromto="0.00167 0.00684 0.00627  0.00131 0.00711 0.00630" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_2" class="tail" fromto="0.00131 0.00711 0.00630  0.00090 0.00741 0.00630" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_3" class="tail" fromto="0.00090 0.00741 0.00630  0.00049 0.00772 0.00630" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_4" class="tail" fromto="0.00049 0.00772 0.00630  0.00012 0.00799 0.00630" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_5" class="tail" fromto="0.00012 0.00799 0.00630  -0.00029 0.00829 0.00627" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_6" class="tail" fromto="-0.00029 0.00829 0.00627  -0.00070 0.00859 0.00620" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_7" class="tail" fromto="-0.00070 0.00859 0.00620  -0.00107 0.00886 0.00614" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_8" class="tail" fromto="-0.00107 0.00886 0.00614  -0.00148 0.00915 0.00605" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_9" class="tail" fromto="-0.00148 0.00915 0.00605  -0.00190 0.00945 0.00594" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_10" class="tail" fromto="-0.00190 0.00945 0.00594  -0.00227 0.00971 0.00582" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_11" class="tail" fromto="-0.00227 0.00971 0.00582  -0.00269 0.01000 0.00559" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_12" class="tail" fromto="-0.00269 0.01000 0.00559  -0.00311 0.01028 0.00523" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_13" class="tail" fromto="-0.00311 0.01028 0.00523  -0.00348 0.01054 0.00502" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_14" class="tail" fromto="-0.00348 0.01054 0.00502  -0.00390 0.01082 0.00484" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_15" class="tail" fromto="-0.00390 0.01082 0.00484  -0.00433 0.01109 0.00462" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_16" class="tail" fromto="-0.00433 0.01109 0.00462  -0.00471 0.01133 0.00470" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_17" class="tail" fromto="-0.00471 0.01133 0.00470  -0.00514 0.01160 0.00486" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_18" class="tail" fromto="-0.00514 0.01160 0.00486  -0.00557 0.01187 0.00490" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_19" class="tail" fromto="-0.00557 0.01187 0.00490  -0.00596 0.01210 0.00489" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_20" class="tail" fromto="-0.00596 0.01210 0.00489  -0.00639 0.01236 0.00484" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_21" class="tail" fromto="-0.00639 0.01236 0.00484  -0.00683 0.01261 0.00478" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_22" class="tail" fromto="-0.00683 0.01261 0.00478  -0.00727 0.01286 0.00474" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_23" class="tail" fromto="-0.00727 0.01286 0.00474  -0.00767 0.01308 0.00471" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_24" class="tail" fromto="-0.00767 0.01308 0.00471  -0.00811 0.01332 0.00456" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_25" class="tail" fromto="-0.00811 0.01332 0.00456  -0.00856 0.01356 0.00420" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_26" class="tail" fromto="-0.00856 0.01356 0.00420  -0.00896 0.01376 0.00388" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_27" class="tail" fromto="-0.00896 0.01376 0.00388  -0.00941 0.01399 0.00386" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_28" class="tail" fromto="-0.00941 0.01399 0.00386  -0.00987 0.01422 0.00398" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_29" class="tail" fromto="-0.00987 0.01422 0.00398  -0.01027 0.01441 0.00401" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_30" class="tail" fromto="-0.01027 0.01441 0.00401  -0.01073 0.01463 0.00398" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_31" class="tail" fromto="-0.01073 0.01463 0.00398  -0.01119 0.01485 0.00388" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_32" class="tail" fromto="-0.01119 0.01485 0.00388  -0.01160 0.01503 0.00372" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_33" class="tail" fromto="-0.01160 0.01503 0.00372  -0.01206 0.01524 0.00350" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_34" class="tail" fromto="-0.01206 0.01524 0.00350  -0.01253 0.01545 0.00322" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_35" class="tail" fromto="-0.01253 0.01545 0.00322  -0.01295 0.01563 0.00286" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_36" class="tail" fromto="-0.01295 0.01563 0.00286  -0.01341 0.01583 0.00226" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_37" class="tail" fromto="-0.01341 0.01583 0.00226  -0.01388 0.01602 0.00167" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_38" class="tail" fromto="-0.01388 0.01602 0.00167  -0.01430 0.01620 0.00144" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_39" class="tail" fromto="-0.01430 0.01620 0.00144  -0.01477 0.01639 0.00172" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_40" class="tail" fromto="-0.01477 0.01639 0.00172  -0.01525 0.01658 0.00255" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_41" class="tail" fromto="-0.01525 0.01658 0.00255  -0.01567 0.01675 0.00340" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_42" class="tail" fromto="-0.01567 0.01675 0.00340  -0.01614 0.01694 0.00427" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_43" class="tail" fromto="-0.01614 0.01694 0.00427  -0.01662 0.01713 0.00501" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_44" class="tail" fromto="-0.01662 0.01713 0.00501  -0.01704 0.01730 0.00540" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_1_45" class="tail" fromto="-0.01704 0.01730 0.00540  -0.01751 0.01749 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_0" class="tail" fromto="0.00819 0.01186 0.00492  0.00764 0.01208 0.00516" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_1" class="tail" fromto="0.00764 0.01208 0.00516  0.00715 0.01228 0.00522" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_2" class="tail" fromto="0.00715 0.01228 0.00522  0.00660 0.01250 0.00523" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_3" class="tail" fromto="0.00660 0.01250 0.00523  0.00605 0.01272 0.00522" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_4" class="tail" fromto="0.00605 0.01272 0.00522  0.00556 0.01291 0.00520" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_5" class="tail" fromto="0.00556 0.01291 0.00520  0.00501 0.01312 0.00516" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_6" class="tail" fromto="0.00501 0.01312 0.00516  0.00446 0.01334 0.00514" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_7" class="tail" fromto="0.00446 0.01334 0.00514  0.00397 0.01352 0.00511" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_8" class="tail" fromto="0.00397 0.01352 0.00511  0.00342 0.01373 0.00505" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_9" class="tail" fromto="0.00342 0.01373 0.00505  0.00286 0.01394 0.00494" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_10" class="tail" fromto="0.00286 0.01394 0.00494  0.00237 0.01412 0.00468" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_11" class="tail" fromto="0.00237 0.01412 0.00468  0.00181 0.01431 0.00423" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_12" class="tail" fromto="0.00181 0.01431 0.00423  0.00126 0.01451 0.00403" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_13" class="tail" fromto="0.00126 0.01451 0.00403  0.00076 0.01467 0.00418" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_14" class="tail" fromto="0.00076 0.01467 0.00418  0.00020 0.01486 0.00448" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_15" class="tail" fromto="0.00020 0.01486 0.00448  -0.00036 0.01504 0.00478" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_16" class="tail" fromto="-0.00036 0.01504 0.00478  -0.00086 0.01519 0.00493" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_17" class="tail" fromto="-0.00086 0.01519 0.00493  -0.00142 0.01536 0.00495" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_18" class="tail" fromto="-0.00142 0.01536 0.00495  -0.00198 0.01552 0.00490" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_19" class="tail" fromto="-0.00198 0.01552 0.00490  -0.00248 0.01566 0.00476" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_20" class="tail" fromto="-0.00248 0.01566 0.00476  -0.00305 0.01582 0.00455" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_21" class="tail" fromto="-0.00305 0.01582 0.00455  -0.00362 0.01596 0.00438" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_22" class="tail" fromto="-0.00362 0.01596 0.00438  -0.00419 0.01610 0.00433" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_23" class="tail" fromto="-0.00419 0.01610 0.00433  -0.00469 0.01622 0.00432" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_24" class="tail" fromto="-0.00469 0.01622 0.00432  -0.00527 0.01635 0.00431" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_25" class="tail" fromto="-0.00527 0.01635 0.00431  -0.00584 0.01648 0.00424" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_26" class="tail" fromto="-0.00584 0.01648 0.00424  -0.00635 0.01658 0.00408" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_27" class="tail" fromto="-0.00635 0.01658 0.00408  -0.00692 0.01670 0.00387" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_28" class="tail" fromto="-0.00692 0.01670 0.00387  -0.00750 0.01681 0.00375" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_29" class="tail" fromto="-0.00750 0.01681 0.00375  -0.00802 0.01690 0.00367" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_30" class="tail" fromto="-0.00802 0.01690 0.00367  -0.00860 0.01700 0.00352" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_31" class="tail" fromto="-0.00860 0.01700 0.00352  -0.00918 0.01709 0.00332" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_32" class="tail" fromto="-0.00918 0.01709 0.00332  -0.00969 0.01717 0.00302" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_33" class="tail" fromto="-0.00969 0.01717 0.00302  -0.01028 0.01725 0.00268" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_34" class="tail" fromto="-0.01028 0.01725 0.00268  -0.01086 0.01733 0.00254" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_35" class="tail" fromto="-0.01086 0.01733 0.00254  -0.01138 0.01740 0.00238" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_36" class="tail" fromto="-0.01138 0.01740 0.00238  -0.01197 0.01747 0.00202" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_37" class="tail" fromto="-0.01197 0.01747 0.00202  -0.01255 0.01754 0.00158" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_38" class="tail" fromto="-0.01255 0.01754 0.00158  -0.01307 0.01760 0.00146" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_39" class="tail" fromto="-0.01307 0.01760 0.00146  -0.01366 0.01766 0.00197" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_40" class="tail" fromto="-0.01366 0.01766 0.00197  -0.01425 0.01773 0.00282" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_41" class="tail" fromto="-0.01425 0.01773 0.00282  -0.01477 0.01778 0.00359" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_42" class="tail" fromto="-0.01477 0.01778 0.00359  -0.01536 0.01784 0.00440" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_43" class="tail" fromto="-0.01536 0.01784 0.00440  -0.01595 0.01789 0.00510" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_44" class="tail" fromto="-0.01595 0.01789 0.00510  -0.01648 0.01794 0.00548" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_2_45" class="tail" fromto="-0.01648 0.01794 0.00548  -0.01707 0.01800 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_0" class="tail" fromto="-0.00778 0.00142 0.00587  -0.00809 0.00170 0.00600" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_1" class="tail" fromto="-0.00809 0.00170 0.00600  -0.00836 0.00195 0.00602" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_2" class="tail" fromto="-0.00836 0.00195 0.00602  -0.00866 0.00222 0.00599" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_3" class="tail" fromto="-0.00866 0.00222 0.00599  -0.00897 0.00250 0.00597" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_4" class="tail" fromto="-0.00897 0.00250 0.00597  -0.00924 0.00275 0.00594" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_5" class="tail" fromto="-0.00924 0.00275 0.00594  -0.00954 0.00303 0.00588" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_6" class="tail" fromto="-0.00954 0.00303 0.00588  -0.00984 0.00331 0.00582" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_7" class="tail" fromto="-0.00984 0.00331 0.00582  -0.01011 0.00357 0.00579" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_8" class="tail" fromto="-0.01011 0.00357 0.00579  -0.01041 0.00385 0.00572" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_9" class="tail" fromto="-0.01041 0.00385 0.00572  -0.01070 0.00414 0.00557" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_10" class="tail" fromto="-0.01070 0.00414 0.00557  -0.01097 0.00439 0.00549" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_11" class="tail" fromto="-0.01097 0.00439 0.00549  -0.01126 0.00468 0.00551" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_12" class="tail" fromto="-0.01126 0.00468 0.00551  -0.01155 0.00497 0.00552" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_13" class="tail" fromto="-0.01155 0.00497 0.00552  -0.01180 0.00523 0.00552" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_14" class="tail" fromto="-0.01180 0.00523 0.00552  -0.01209 0.00553 0.00550" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_15" class="tail" fromto="-0.01209 0.00553 0.00550  -0.01237 0.00582 0.00543" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_16" class="tail" fromto="-0.01237 0.00582 0.00543  -0.01262 0.00609 0.00534" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_17" class="tail" fromto="-0.01262 0.00609 0.00534  -0.01290 0.00639 0.00521" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_18" class="tail" fromto="-0.01290 0.00639 0.00521  -0.01317 0.00670 0.00507" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_19" class="tail" fromto="-0.01317 0.00670 0.00507  -0.01341 0.00697 0.00492" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_20" class="tail" fromto="-0.01341 0.00697 0.00492  -0.01368 0.00728 0.00472" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_21" class="tail" fromto="-0.01368 0.00728 0.00472  -0.01394 0.00759 0.00451" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_22" class="tail" fromto="-0.01394 0.00759 0.00451  -0.01421 0.00791 0.00429" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_23" class="tail" fromto="-0.01421 0.00791 0.00429  -0.01444 0.00819 0.00412" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_24" class="tail" fromto="-0.01444 0.00819 0.00412  -0.01469 0.00851 0.00400" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_25" class="tail" fromto="-0.01469 0.00851 0.00400  -0.01494 0.00883 0.00398" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_26" class="tail" fromto="-0.01494 0.00883 0.00398  -0.01516 0.00912 0.00398" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_27" class="tail" fromto="-0.01516 0.00912 0.00398  -0.01541 0.00945 0.00397" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_28" class="tail" fromto="-0.01541 0.00945 0.00397  -0.01565 0.00978 0.00392" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_29" class="tail" fromto="-0.01565 0.00978 0.00392  -0.01587 0.01007 0.00381" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_30" class="tail" fromto="-0.01587 0.01007 0.00381  -0.01610 0.01041 0.00362" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_31" class="tail" fromto="-0.01610 0.01041 0.00362  -0.01634 0.01074 0.00340" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_32" class="tail" fromto="-0.01634 0.01074 0.00340  -0.01655 0.01104 0.00318" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_33" class="tail" fromto="-0.01655 0.01104 0.00318  -0.01678 0.01139 0.00290" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_34" class="tail" fromto="-0.01678 0.01139 0.00290  -0.01700 0.01173 0.00257" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_35" class="tail" fromto="-0.01700 0.01173 0.00257  -0.01720 0.01203 0.00221" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_36" class="tail" fromto="-0.01720 0.01203 0.00221  -0.01743 0.01238 0.00176" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_37" class="tail" fromto="-0.01743 0.01238 0.00176  -0.01765 0.01273 0.00145" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_38" class="tail" fromto="-0.01765 0.01273 0.00145  -0.01784 0.01304 0.00163" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_39" class="tail" fromto="-0.01784 0.01304 0.00163  -0.01806 0.01339 0.00232" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_40" class="tail" fromto="-0.01806 0.01339 0.00232  -0.01828 0.01374 0.00312" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_41" class="tail" fromto="-0.01828 0.01374 0.00312  -0.01847 0.01405 0.00378" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_42" class="tail" fromto="-0.01847 0.01405 0.00378  -0.01869 0.01440 0.00448" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_43" class="tail" fromto="-0.01869 0.01440 0.00448  -0.01890 0.01476 0.00507" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_44" class="tail" fromto="-0.01890 0.01476 0.00507  -0.01909 0.01507 0.00539" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_3_45" class="tail" fromto="-0.01909 0.01507 0.00539  -0.01931 0.01543 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_0" class="tail" fromto="0.00033 0.00025 0.00643  -0.00015 0.00054 0.00661" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_1" class="tail" fromto="-0.00015 0.00054 0.00661  -0.00058 0.00081 0.00666" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_2" class="tail" fromto="-0.00058 0.00081 0.00666  -0.00106 0.00110 0.00671" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_3" class="tail" fromto="-0.00106 0.00110 0.00671  -0.00154 0.00140 0.00675" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_4" class="tail" fromto="-0.00154 0.00140 0.00675  -0.00196 0.00166 0.00677" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_5" class="tail" fromto="-0.00196 0.00166 0.00677  -0.00244 0.00196 0.00677" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_6" class="tail" fromto="-0.00244 0.00196 0.00677  -0.00292 0.00226 0.00676" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_7" class="tail" fromto="-0.00292 0.00226 0.00676  -0.00334 0.00253 0.00671" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_8" class="tail" fromto="-0.00334 0.00253 0.00671  -0.00381 0.00284 0.00664" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_9" class="tail" fromto="-0.00381 0.00284 0.00664  -0.00429 0.00314 0.00657" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_10" class="tail" fromto="-0.00429 0.00314 0.00657  -0.00470 0.00342 0.00650" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_11" class="tail" fromto="-0.00470 0.00342 0.00650  -0.00517 0.00373 0.00639" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_12" class="tail" fromto="-0.00517 0.00373 0.00639  -0.00564 0.00404 0.00617" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_13" class="tail" fromto="-0.00564 0.00404 0.00617  -0.00605 0.00433 0.00586" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_14" class="tail" fromto="-0.00605 0.00433 0.00586  -0.00651 0.00465 0.00566" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_15" class="tail" fromto="-0.00651 0.00465 0.00566  -0.00696 0.00497 0.00571" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_16" class="tail" fromto="-0.00696 0.00497 0.00571  -0.00737 0.00527 0.00575" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_17" class="tail" fromto="-0.00737 0.00527 0.00575  -0.00782 0.00560 0.00574" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_18" class="tail" fromto="-0.00782 0.00560 0.00574  -0.00826 0.00593 0.00560" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_19" class="tail" fromto="-0.00826 0.00593 0.00560  -0.00866 0.00624 0.00526" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_20" class="tail" fromto="-0.00866 0.00624 0.00526  -0.00910 0.00658 0.00484" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_21" class="tail" fromto="-0.00910 0.00658 0.00484  -0.00954 0.00693 0.00476" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_22" class="tail" fromto="-0.00954 0.00693 0.00476  -0.00997 0.00728 0.00503" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_23" class="tail" fromto="-0.00997 0.00728 0.00503  -0.01035 0.00760 0.00520" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_24" class="tail" fromto="-0.01035 0.00760 0.00520  -0.01078 0.00796 0.00523" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_25" class="tail" fromto="-0.01078 0.00796 0.00523  -0.01121 0.00832 0.00521" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_26" class="tail" fromto="-0.01121 0.00832 0.00521  -0.01158 0.00865 0.00515" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_27" class="tail" fromto="-0.01158 0.00865 0.00515  -0.01200 0.00902 0.00503" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_28" class="tail" fromto="-0.01200 0.00902 0.00503  -0.01241 0.00939 0.00485" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_29" class="tail" fromto="-0.01241 0.00939 0.00485  -0.01278 0.00973 0.00469" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_30" class="tail" fromto="-0.01278 0.00973 0.00469  -0.01319 0.01011 0.00454" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_31" class="tail" fromto="-0.01319 0.01011 0.00454  -0.01360 0.01050 0.00437" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_32" class="tail" fromto="-0.01360 0.01050 0.00437  -0.01395 0.01085 0.00418" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_33" class="tail" fromto="-0.01395 0.01085 0.00418  -0.01436 0.01124 0.00401" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_34" class="tail" fromto="-0.01436 0.01124 0.00401  -0.01475 0.01164 0.00383" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_35" class="tail" fromto="-0.01475 0.01164 0.00383  -0.01511 0.01199 0.00355" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_36" class="tail" fromto="-0.01511 0.01199 0.00355  -0.01550 0.01239 0.00298" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_37" class="tail" fromto="-0.01550 0.01239 0.00298  -0.01589 0.01279 0.00233" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_38" class="tail" fromto="-0.01589 0.01279 0.00233  -0.01624 0.01316 0.00188" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_39" class="tail" fromto="-0.01624 0.01316 0.00188  -0.01663 0.01356 0.00167" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_40" class="tail" fromto="-0.01663 0.01356 0.00167  -0.01702 0.01397 0.00199" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_41" class="tail" fromto="-0.01702 0.01397 0.00199  -0.01736 0.01434 0.00279" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_42" class="tail" fromto="-0.01736 0.01434 0.00279  -0.01775 0.01475 0.00386" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_43" class="tail" fromto="-0.01775 0.01475 0.00386  -0.01813 0.01516 0.00478" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_44" class="tail" fromto="-0.01813 0.01516 0.00478  -0.01847 0.01553 0.00525" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_4_45" class="tail" fromto="-0.01847 0.01553 0.00525  -0.01886 0.01594 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_0" class="tail" fromto="0.01111 -0.00164 0.00527  0.01048 -0.00118 0.00565" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_1" class="tail" fromto="0.01048 -0.00118 0.00565  0.00992 -0.00077 0.00591" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_2" class="tail" fromto="0.00992 -0.00077 0.00591  0.00929 -0.00030 0.00623" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_3" class="tail" fromto="0.00929 -0.00030 0.00623  0.00867 0.00016 0.00648" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_4" class="tail" fromto="0.00867 0.00016 0.00648  0.00811 0.00057 0.00656" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_5" class="tail" fromto="0.00811 0.00057 0.00656  0.00748 0.00103 0.00653" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_6" class="tail" fromto="0.00748 0.00103 0.00653  0.00684 0.00149 0.00638" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_7" class="tail" fromto="0.00684 0.00149 0.00638  0.00628 0.00189 0.00620" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_8" class="tail" fromto="0.00628 0.00189 0.00620  0.00565 0.00235 0.00623" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_9" class="tail" fromto="0.00565 0.00235 0.00623  0.00502 0.00280 0.00642" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_10" class="tail" fromto="0.00502 0.00280 0.00642  0.00445 0.00320 0.00650" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_11" class="tail" fromto="0.00445 0.00320 0.00650  0.00382 0.00365 0.00652" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_12" class="tail" fromto="0.00382 0.00365 0.00652  0.00318 0.00410 0.00650" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_13" class="tail" fromto="0.00318 0.00410 0.00650  0.00261 0.00450 0.00645" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_14" class="tail" fromto="0.00261 0.00450 0.00645  0.00197 0.00494 0.00637" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_15" class="tail" fromto="0.00197 0.00494 0.00637  0.00133 0.00538 0.00633" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_16" class="tail" fromto="0.00133 0.00538 0.00633  0.00075 0.00577 0.00627" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_17" class="tail" fromto="0.00075 0.00577 0.00627  0.00011 0.00621 0.00622" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_18" class="tail" fromto="0.00011 0.00621 0.00622  -0.00054 0.00664 0.00624" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_19" class="tail" fromto="-0.00054 0.00664 0.00624  -0.00112 0.00702 0.00626" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_20" class="tail" fromto="-0.00112 0.00702 0.00626  -0.00177 0.00745 0.00625" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_21" class="tail" fromto="-0.00177 0.00745 0.00625  -0.00242 0.00787 0.00619" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_22" class="tail" fromto="-0.00242 0.00787 0.00619  -0.00307 0.00830 0.00602" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_23" class="tail" fromto="-0.00307 0.00830 0.00602  -0.00366 0.00867 0.00589" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_24" class="tail" fromto="-0.00366 0.00867 0.00589  -0.00432 0.00908 0.00585" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_25" class="tail" fromto="-0.00432 0.00908 0.00585  -0.00498 0.00949 0.00583" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_26" class="tail" fromto="-0.00498 0.00949 0.00583  -0.00557 0.00986 0.00577" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_27" class="tail" fromto="-0.00557 0.00986 0.00577  -0.00623 0.01027 0.00563" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_28" class="tail" fromto="-0.00623 0.01027 0.00563  -0.00690 0.01067 0.00543" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_29" class="tail" fromto="-0.00690 0.01067 0.00543  -0.00749 0.01103 0.00519" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_30" class="tail" fromto="-0.00749 0.01103 0.00519  -0.00816 0.01142 0.00479" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_31" class="tail" fromto="-0.00816 0.01142 0.00479  -0.00883 0.01182 0.00428" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_32" class="tail" fromto="-0.00883 0.01182 0.00428  -0.00943 0.01217 0.00400" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_33" class="tail" fromto="-0.00943 0.01217 0.00400  -0.01010 0.01256 0.00385" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_34" class="tail" fromto="-0.01010 0.01256 0.00385  -0.01078 0.01295 0.00367" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_35" class="tail" fromto="-0.01078 0.01295 0.00367  -0.01138 0.01330 0.00344" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_36" class="tail" fromto="-0.01138 0.01330 0.00344  -0.01206 0.01368 0.00310" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_37" class="tail" fromto="-0.01206 0.01368 0.00310  -0.01273 0.01407 0.00274" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_38" class="tail" fromto="-0.01273 0.01407 0.00274  -0.01334 0.01441 0.00262" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_39" class="tail" fromto="-0.01334 0.01441 0.00262  -0.01402 0.01479 0.00255" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_40" class="tail" fromto="-0.01402 0.01479 0.00255  -0.01470 0.01517 0.00239" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_41" class="tail" fromto="-0.01470 0.01517 0.00239  -0.01531 0.01550 0.00250" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_42" class="tail" fromto="-0.01531 0.01550 0.00250  -0.01599 0.01588 0.00342" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_43" class="tail" fromto="-0.01599 0.01588 0.00342  -0.01667 0.01626 0.00460" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_44" class="tail" fromto="-0.01667 0.01626 0.00460  -0.01728 0.01659 0.00525" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_5_45" class="tail" fromto="-0.01728 0.01659 0.00525  -0.01796 0.01697 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_0" class="tail" fromto="-0.00412 -0.00689 0.00597  -0.00454 -0.00645 0.00613" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_1" class="tail" fromto="-0.00454 -0.00645 0.00613  -0.00491 -0.00606 0.00617" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_2" class="tail" fromto="-0.00491 -0.00606 0.00617  -0.00532 -0.00562 0.00616" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_3" class="tail" fromto="-0.00532 -0.00562 0.00616  -0.00574 -0.00518 0.00606" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_4" class="tail" fromto="-0.00574 -0.00518 0.00606  -0.00611 -0.00479 0.00574" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_5" class="tail" fromto="-0.00611 -0.00479 0.00574  -0.00652 -0.00435 0.00518" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_6" class="tail" fromto="-0.00652 -0.00435 0.00518  -0.00693 -0.00390 0.00496" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_7" class="tail" fromto="-0.00693 -0.00390 0.00496  -0.00730 -0.00351 0.00521" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_8" class="tail" fromto="-0.00730 -0.00351 0.00521  -0.00771 -0.00306 0.00564" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_9" class="tail" fromto="-0.00771 -0.00306 0.00564  -0.00811 -0.00261 0.00586" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_10" class="tail" fromto="-0.00811 -0.00261 0.00586  -0.00847 -0.00222 0.00590" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_11" class="tail" fromto="-0.00847 -0.00222 0.00590  -0.00887 -0.00176 0.00590" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_12" class="tail" fromto="-0.00887 -0.00176 0.00590  -0.00927 -0.00131 0.00590" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_13" class="tail" fromto="-0.00927 -0.00131 0.00590  -0.00962 -0.00091 0.00588" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_14" class="tail" fromto="-0.00962 -0.00091 0.00588  -0.01001 -0.00045 0.00581" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_15" class="tail" fromto="-0.01001 -0.00045 0.00581  -0.01040 0.00001 0.00574" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_16" class="tail" fromto="-0.01040 0.00001 0.00574  -0.01075 0.00042 0.00575" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_17" class="tail" fromto="-0.01075 0.00042 0.00575  -0.01113 0.00089 0.00576" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_18" class="tail" fromto="-0.01113 0.00089 0.00576  -0.01151 0.00135 0.00573" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_19" class="tail" fromto="-0.01151 0.00135 0.00573  -0.01184 0.00177 0.00567" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_20" class="tail" fromto="-0.01184 0.00177 0.00567  -0.01221 0.00225 0.00562" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_21" class="tail" fromto="-0.01221 0.00225 0.00562  -0.01258 0.00272 0.00560" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_22" class="tail" fromto="-0.01258 0.00272 0.00560  -0.01295 0.00320 0.00553" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_23" class="tail" fromto="-0.01295 0.00320 0.00553  -0.01327 0.00363 0.00532" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_24" class="tail" fromto="-0.01327 0.00363 0.00532  -0.01362 0.00411 0.00506" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_25" class="tail" fromto="-0.01362 0.00411 0.00506  -0.01398 0.00460 0.00486" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_26" class="tail" fromto="-0.01398 0.00460 0.00486  -0.01429 0.00504 0.00476" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_27" class="tail" fromto="-0.01429 0.00504 0.00476  -0.01464 0.00553 0.00473" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_28" class="tail" fromto="-0.01464 0.00553 0.00473  -0.01498 0.00602 0.00466" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_29" class="tail" fromto="-0.01498 0.00602 0.00466  -0.01528 0.00647 0.00455" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_30" class="tail" fromto="-0.01528 0.00647 0.00455  -0.01562 0.00697 0.00442" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_31" class="tail" fromto="-0.01562 0.00697 0.00442  -0.01595 0.00747 0.00428" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_32" class="tail" fromto="-0.01595 0.00747 0.00428  -0.01624 0.00792 0.00413" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_33" class="tail" fromto="-0.01624 0.00792 0.00413  -0.01657 0.00842 0.00390" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_34" class="tail" fromto="-0.01657 0.00842 0.00390  -0.01689 0.00893 0.00365" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_35" class="tail" fromto="-0.01689 0.00893 0.00365  -0.01718 0.00939 0.00342" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_36" class="tail" fromto="-0.01718 0.00939 0.00342  -0.01750 0.00990 0.00311" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_37" class="tail" fromto="-0.01750 0.00990 0.00311  -0.01782 0.01042 0.00272" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_38" class="tail" fromto="-0.01782 0.01042 0.00272  -0.01810 0.01087 0.00230" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_39" class="tail" fromto="-0.01810 0.01087 0.00230  -0.01841 0.01139 0.00195" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_40" class="tail" fromto="-0.01841 0.01139 0.00195  -0.01872 0.01191 0.00233" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_41" class="tail" fromto="-0.01872 0.01191 0.00233  -0.01900 0.01237 0.00321" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_42" class="tail" fromto="-0.01900 0.01237 0.00321  -0.01931 0.01289 0.00425" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_43" class="tail" fromto="-0.01931 0.01289 0.00425  -0.01962 0.01341 0.00513" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_44" class="tail" fromto="-0.01962 0.01341 0.00513  -0.01989 0.01387 0.00559" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_6_45" class="tail" fromto="-0.01989 0.01387 0.00559  -0.02020 0.01440 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_0" class="tail" fromto="0.00111 -0.01134 0.00562  0.00057 -0.01080 0.00581" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_1" class="tail" fromto="0.00057 -0.01080 0.00581  0.00010 -0.01032 0.00585" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_2" class="tail" fromto="0.00010 -0.01032 0.00585  -0.00044 -0.00978 0.00584" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_3" class="tail" fromto="-0.00044 -0.00978 0.00584  -0.00098 -0.00924 0.00581" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_4" class="tail" fromto="-0.00098 -0.00924 0.00581  -0.00145 -0.00876 0.00589" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_5" class="tail" fromto="-0.00145 -0.00876 0.00589  -0.00198 -0.00822 0.00603" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_6" class="tail" fromto="-0.00198 -0.00822 0.00603  -0.00251 -0.00767 0.00609" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_7" class="tail" fromto="-0.00251 -0.00767 0.00609  -0.00298 -0.00719 0.00610" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_8" class="tail" fromto="-0.00298 -0.00719 0.00610  -0.00351 -0.00664 0.00605" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_9" class="tail" fromto="-0.00351 -0.00664 0.00605  -0.00403 -0.00609 0.00587" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_10" class="tail" fromto="-0.00403 -0.00609 0.00587  -0.00450 -0.00560 0.00571" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_11" class="tail" fromto="-0.00450 -0.00560 0.00571  -0.00501 -0.00504 0.00564" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_12" class="tail" fromto="-0.00501 -0.00504 0.00564  -0.00553 -0.00449 0.00567" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_13" class="tail" fromto="-0.00553 -0.00449 0.00567  -0.00598 -0.00399 0.00569" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_14" class="tail" fromto="-0.00598 -0.00399 0.00569  -0.00649 -0.00342 0.00569" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_15" class="tail" fromto="-0.00649 -0.00342 0.00569  -0.00699 -0.00286 0.00569" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_16" class="tail" fromto="-0.00699 -0.00286 0.00569  -0.00744 -0.00235 0.00572" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_17" class="tail" fromto="-0.00744 -0.00235 0.00572  -0.00793 -0.00178 0.00575" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_18" class="tail" fromto="-0.00793 -0.00178 0.00575  -0.00842 -0.00120 0.00576" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_19" class="tail" fromto="-0.00842 -0.00120 0.00576  -0.00885 -0.00069 0.00582" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_20" class="tail" fromto="-0.00885 -0.00069 0.00582  -0.00934 -0.00011 0.00594" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_21" class="tail" fromto="-0.00934 -0.00011 0.00594  -0.00981 0.00048 0.00599" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_22" class="tail" fromto="-0.00981 0.00048 0.00599  -0.01029 0.00107 0.00599" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_23" class="tail" fromto="-0.01029 0.00107 0.00599  -0.01070 0.00160 0.00594" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_24" class="tail" fromto="-0.01070 0.00160 0.00594  -0.01117 0.00220 0.00581" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_25" class="tail" fromto="-0.01117 0.00220 0.00581  -0.01163 0.00280 0.00567" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_26" class="tail" fromto="-0.01163 0.00280 0.00567  -0.01203 0.00334 0.00557" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_27" class="tail" fromto="-0.01203 0.00334 0.00557  -0.01248 0.00394 0.00546" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_28" class="tail" fromto="-0.01248 0.00394 0.00546  -0.01293 0.00456 0.00534" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_29" class="tail" fromto="-0.01293 0.00456 0.00534  -0.01332 0.00510 0.00523" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_30" class="tail" fromto="-0.01332 0.00510 0.00523  -0.01376 0.00572 0.00506" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_31" class="tail" fromto="-0.01376 0.00572 0.00506  -0.01419 0.00634 0.00478" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_32" class="tail" fromto="-0.01419 0.00634 0.00478  -0.01457 0.00690 0.00460" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_33" class="tail" fromto="-0.01457 0.00690 0.00460  -0.01500 0.00752 0.00449" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_34" class="tail" fromto="-0.01500 0.00752 0.00449  -0.01542 0.00815 0.00433" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_35" class="tail" fromto="-0.01542 0.00815 0.00433  -0.01580 0.00871 0.00418" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_36" class="tail" fromto="-0.01580 0.00871 0.00418  -0.01622 0.00935 0.00395" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_37" class="tail" fromto="-0.01622 0.00935 0.00395  -0.01663 0.00998 0.00364" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_38" class="tail" fromto="-0.01663 0.00998 0.00364  -0.01700 0.01055 0.00331" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_39" class="tail" fromto="-0.01700 0.01055 0.00331  -0.01741 0.01119 0.00287" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_40" class="tail" fromto="-0.01741 0.01119 0.00287  -0.01782 0.01183 0.00245" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_41" class="tail" fromto="-0.01782 0.01183 0.00245  -0.01818 0.01240 0.00265" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_42" class="tail" fromto="-0.01818 0.01240 0.00265  -0.01858 0.01305 0.00368" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_43" class="tail" fromto="-0.01858 0.01305 0.00368  -0.01899 0.01369 0.00482" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_44" class="tail" fromto="-0.01899 0.01369 0.00482  -0.01935 0.01427 0.00542" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_7_45" class="tail" fromto="-0.01935 0.01427 0.00542  -0.01975 0.01491 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_0" class="tail" fromto="0.01387 -0.00527 0.00472  0.01318 -0.00473 0.00488" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_1" class="tail" fromto="0.01318 -0.00473 0.00488  0.01256 -0.00425 0.00493" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_2" class="tail" fromto="0.01256 -0.00425 0.00493  0.01186 -0.00371 0.00508" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_3" class="tail" fromto="0.01186 -0.00371 0.00508  0.01117 -0.00317 0.00541" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_4" class="tail" fromto="0.01117 -0.00317 0.00541  0.01055 -0.00270 0.00558" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_5" class="tail" fromto="0.01055 -0.00270 0.00558  0.00985 -0.00216 0.00576" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_6" class="tail" fromto="0.00985 -0.00216 0.00576  0.00915 -0.00163 0.00601" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_7" class="tail" fromto="0.00915 -0.00163 0.00601  0.00853 -0.00115 0.00618" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_8" class="tail" fromto="0.00853 -0.00115 0.00618  0.00783 -0.00062 0.00639" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_9" class="tail" fromto="0.00783 -0.00062 0.00639  0.00713 -0.00009 0.00664" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_10" class="tail" fromto="0.00713 -0.00009 0.00664  0.00650 0.00038 0.00675" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_11" class="tail" fromto="0.00650 0.00038 0.00675  0.00580 0.00090 0.00675" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_12" class="tail" fromto="0.00580 0.00090 0.00675  0.00509 0.00142 0.00666" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_13" class="tail" fromto="0.00509 0.00142 0.00666  0.00446 0.00189 0.00659" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_14" class="tail" fromto="0.00446 0.00189 0.00659  0.00375 0.00240 0.00659" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_15" class="tail" fromto="0.00375 0.00240 0.00659  0.00304 0.00292 0.00660" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_16" class="tail" fromto="0.00304 0.00292 0.00660  0.00241 0.00337 0.00657" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_17" class="tail" fromto="0.00241 0.00337 0.00657  0.00169 0.00388 0.00650" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_18" class="tail" fromto="0.00169 0.00388 0.00650  0.00097 0.00439 0.00646" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_19" class="tail" fromto="0.00097 0.00439 0.00646  0.00033 0.00483 0.00647" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_20" class="tail" fromto="0.00033 0.00483 0.00647  -0.00039 0.00533 0.00648" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_21" class="tail" fromto="-0.00039 0.00533 0.00648  -0.00111 0.00583 0.00649" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_22" class="tail" fromto="-0.00111 0.00583 0.00649  -0.00184 0.00632 0.00648" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_23" class="tail" fromto="-0.00184 0.00632 0.00648  -0.00249 0.00675 0.00643" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_24" class="tail" fromto="-0.00249 0.00675 0.00643  -0.00322 0.00724 0.00627" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_25" class="tail" fromto="-0.00322 0.00724 0.00627  -0.00396 0.00772 0.00603" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_26" class="tail" fromto="-0.00396 0.00772 0.00603  -0.00461 0.00814 0.00591" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_27" class="tail" fromto="-0.00461 0.00814 0.00591  -0.00535 0.00862 0.00589" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_28" class="tail" fromto="-0.00535 0.00862 0.00589  -0.00609 0.00909 0.00584" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_29" class="tail" fromto="-0.00609 0.00909 0.00584  -0.00675 0.00951 0.00574" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_30" class="tail" fromto="-0.00675 0.00951 0.00574  -0.00749 0.00997 0.00560" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_31" class="tail" fromto="-0.00749 0.00997 0.00560  -0.00824 0.01044 0.00544" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_32" class="tail" fromto="-0.00824 0.01044 0.00544  -0.00890 0.01084 0.00514" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_33" class="tail" fromto="-0.00890 0.01084 0.00514  -0.00965 0.01130 0.00459" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_34" class="tail" fromto="-0.00965 0.01130 0.00459  -0.01041 0.01176 0.00408" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_35" class="tail" fromto="-0.01041 0.01176 0.00408  -0.01107 0.01216 0.00389" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_36" class="tail" fromto="-0.01107 0.01216 0.00389  -0.01183 0.01261 0.00386" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_37" class="tail" fromto="-0.01183 0.01261 0.00386  -0.01259 0.01306 0.00383" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_38" class="tail" fromto="-0.01259 0.01306 0.00383  -0.01326 0.01346 0.00375" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_39" class="tail" fromto="-0.01326 0.01346 0.00375  -0.01402 0.01390 0.00346" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_40" class="tail" fromto="-0.01402 0.01390 0.00346  -0.01478 0.01435 0.00299" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_41" class="tail" fromto="-0.01478 0.01435 0.00299  -0.01545 0.01474 0.00270" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_42" class="tail" fromto="-0.01545 0.01474 0.00270  -0.01621 0.01518 0.00322" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_43" class="tail" fromto="-0.01621 0.01518 0.00322  -0.01697 0.01562 0.00441" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_44" class="tail" fromto="-0.01697 0.01562 0.00441  -0.01765 0.01601 0.00515" rgba="0.62 0.86 0.96 0"/>
+      <geom name="tail_8_45" class="tail" fromto="-0.01765 0.01601 0.00515  -0.01841 0.01646 0.00770" rgba="0.62 0.86 0.96 0"/>
+      <!-- the thread currently carried by the needle; render_video.py poses these every frame -->
+      <geom name="carry_0" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_1" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_2" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_3" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_4" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_5" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_6" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_7" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_8" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_9" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_10" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_11" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_12" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_13" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_14" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_15" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_16" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_17" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_18" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_19" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_20" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_21" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_22" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_23" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_24" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_25" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_26" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_27" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_28" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_29" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_30" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_31" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_32" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_33" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_34" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_35" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_36" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_37" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_38" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_39" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_40" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_41" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_42" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_43" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_44" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <geom name="carry_45" class="tail" fromto="0 0 0.01  0 0 0.0101" rgba="0.62 0.86 0.96 0"/>
+      <!-- THREADS:END -->
+    </body>
+
+    <!-- ===== Gantry frame (clamped to the table) ===== -->
+    <geom name="clamp_l" type="box" pos="0 -0.215 0.008" size="0.07 0.035 0.008" material="graphite"/>
+    <geom name="clamp_r" type="box" pos="0 0.215 0.008" size="0.07 0.035 0.008" material="graphite"/>
+    <geom name="post_l" type="box" pos="0 -0.215 0.20" size="0.022 0.022 0.185" material="white"/>
+    <geom name="post_r" type="box" pos="0 0.215 0.20" size="0.022 0.022 0.185" material="white"/>
+    <geom name="post_l_trim" type="box" pos="0.0225 -0.215 0.20" size="0.001 0.014 0.17" material="accent"/>
+    <geom name="post_r_trim" type="box" pos="0.0225 0.215 0.20" size="0.001 0.014 0.17" material="accent"/>
+    <geom name="crossbeam" type="box" pos="0 0 0.405" size="0.030 0.245 0.022" material="white"/>
+    <geom name="crossbeam_rail" type="box" pos="0 0 0.380" size="0.010 0.225 0.004" material="rail"/>
+    <!-- Cable carrier lying on the beam -->
+    <geom name="cable_chain" type="box" pos="-0.018 0.06 0.432" size="0.010 0.16 0.006" material="graphite"/>
+
+    <!-- ===== Moving axes: Y along the beam, X across it, Z insertion depth ===== -->
+    <body name="y_carriage" pos="0 0 0.360">
+      <joint name="y" axis="0 1 0" range="-0.12 0.12"/>
+      <geom name="y_bearing" type="box" pos="0 0 0.012" size="0.028 0.030 0.006" material="rail" mass="0.2"/>
+      <geom name="y_block" type="box" size="0.045 0.034 0.010" material="offwhite" mass="0.5"/>
+
+      <body name="x_carriage" pos="0 0 -0.022">
+        <joint name="x" axis="1 0 0" range="-0.06 0.06"/>
+        <geom name="x_beam" type="box" size="0.080 0.010 0.007" material="rail" mass="0.2"/>
+        <geom name="x_block" type="box" pos="0 0 -0.013" size="0.028 0.026 0.008" material="offwhite" mass="0.3"/>
+        <!-- Vertical guide column for the insertion head -->
+        <geom name="z_column" type="box" pos="-0.030 0 -0.085" size="0.007 0.020 0.075" material="white" mass="0.2"/>
+        <geom name="z_rail" type="box" pos="-0.0225 0 -0.085" size="0.0012 0.008 0.072" material="rail" mass="0.01"/>
+
+        <body name="insertion_head" pos="0 0 -0.065">
+          <joint name="depth" axis="0 0 1" range="-0.12 0"/>
+          <geom name="head_slider" type="box" pos="-0.019 0 0" size="0.005 0.016 0.024" material="rail" mass="0.05"/>
+          <geom name="head_body" type="box" size="0.015 0.019 0.030" material="white" mass="0.3"/>
+          <geom name="head_cap" type="capsule" fromto="0 -0.019 0.030  0 0.019 0.030" size="0.015" material="white" mass="0.02"/>
+          <geom name="head_panel" type="box" pos="0.0152 0 0.004" size="0.0005 0.013 0.018" material="graphite" mass="0"/>
+          <geom name="status_light" type="box" pos="0.0158 0 0.019" size="0.0005 0.010 0.0015" material="status_ok" mass="0"/>
+
+          <!-- Stereo camera pods angled toward the needle tip -->
+          <geom name="cam_pod_l" type="cylinder" pos="0.012 -0.020 -0.032" euler="-18 18 0" size="0.0055 0.010" material="offwhite" mass="0.01"/>
+          <geom name="cam_lens_l" type="cylinder" pos="0.0145 -0.0228 -0.0414" euler="-18 18 0" size="0.0038 0.0008" material="glass" mass="0"/>
+          <geom name="cam_pod_r" type="cylinder" pos="0.012 0.020 -0.032" euler="18 18 0" size="0.0055 0.010" material="offwhite" mass="0.01"/>
+          <geom name="cam_lens_r" type="cylinder" pos="0.0145 0.0228 -0.0414" euler="18 18 0" size="0.0038 0.0008" material="glass" mass="0"/>
+          <camera name="head_cam" pos="0.012 0 -0.040" xyaxes="0 -1 0 0.92 0 -0.38" fovy="50"/>
+
+          <!-- Illumination ring around the needle -->
+          <geom name="led_ring_base" type="cylinder" pos="0 0 -0.0315" size="0.0095 0.0015" material="graphite" mass="0"/>
+          <geom name="led_1" type="sphere" pos="0.0072 0 -0.0332" size="0.0011" material="led" mass="0"/>
+          <geom name="led_2" type="sphere" pos="-0.0072 0 -0.0332" size="0.0011" material="led" mass="0"/>
+          <geom name="led_3" type="sphere" pos="0 0.0072 -0.0332" size="0.0011" material="led" mass="0"/>
+          <geom name="led_4" type="sphere" pos="0 -0.0072 -0.0332" size="0.0011" material="led" mass="0"/>
+          <geom name="led_5" type="sphere" pos="0.0051 0.0051 -0.0332" size="0.0011" material="led" mass="0"/>
+          <geom name="led_6" type="sphere" pos="-0.0051 0.0051 -0.0332" size="0.0011" material="led" mass="0"/>
+          <geom name="led_7" type="sphere" pos="0.0051 -0.0051 -0.0332" size="0.0011" material="led" mass="0"/>
+          <geom name="led_8" type="sphere" pos="-0.0051 -0.0051 -0.0332" size="0.0011" material="led" mass="0"/>
+
+          <!-- Needle cartridge and needle -->
+          <geom name="cartridge" type="cylinder" pos="0 0 -0.040" size="0.0032 0.008" material="steel" mass="0.005"/>
+          <geom name="needle" type="cylinder" fromto="0 0 -0.048  0 0 -0.110" size="0.00035" material="steel" mass="0.001"/>
+          <site name="needle_tip" pos="0 0 -0.110" size="0.0008" rgba="1 0.8 0.2 1"/>
+          <!-- The LED ring lights the cortex from the robot head -->
+          <light name="led_ring_light" pos="0 0 -0.034" dir="0 0 -1" cutoff="30" exponent="10" diffuse="0.20 0.22 0.25" specular="0.30 0.30 0.30" castshadow="false"/>
+        </body>
+      </body>
+    </body>
+
+    <!-- ===== Overhead surgical lamp ===== -->
+    <geom name="lamp_pole" type="capsule" fromto="0.55 0.45 -0.60  0.55 0.45 1.05" size="0.018" material="offwhite"/>
+    <geom name="lamp_arm" type="capsule" fromto="0.55 0.45 1.05  0.34 0.25 0.86" size="0.013" material="offwhite"/>
+    <geom name="lamp_head" type="cylinder" pos="0.31 0.225 0.83" euler="18 -22 0" size="0.11 0.025" material="white"/>
+    <geom name="lamp_face" type="cylinder" pos="0.302 0.218 0.806" euler="18 -22 0" size="0.095 0.002" material="lamp"/>
+
+    <!-- Cameras for screenshots and video -->
+    <body name="scene_center" pos="0 0 0.135"/>
+    <body name="overview_center" pos="0 0 0.20"/>
+    <body name="video_target" pos="-0.003 0.004 0.0745"/>
+    <camera name="video" mode="targetbody" target="video_target" pos="0.052 -0.050 0.106" fovy="26"/>
+    <camera name="hero" mode="targetbody" target="scene_center" pos="0.30 -0.26 0.19" fovy="40"/>
+    <camera name="overview" mode="targetbody" target="overview_center" pos="0.78 -0.62 0.46" fovy="36"/>
+    <camera name="closeup" mode="targetbody" target="brain" pos="0.065 -0.060 0.108" fovy="30"/>
+  </worldbody>
+
+  <!-- Position servos so the Control panel sliders drive each axis -->
+  <actuator>
+    <position name="y_servo" joint="y" kp="900" ctrlrange="-0.12 0.12"/>
+    <position name="x_servo" joint="x" kp="900" ctrlrange="-0.06 0.06"/>
+    <position name="depth_servo" joint="depth" kp="900" ctrlrange="-0.12 0"/>
+  </actuator>
+
+  <sensor>
+    <framepos name="tip_position" objtype="site" objname="needle_tip"/>
+  </sensor>
+</mujoco>

@@ -1,2 +1,11 @@
 /target
 runs.csv
+
+# Visual model: large or generated files. Regenerate them with the scripts in viz/ (see viz/RUN.md).
+viz/assets/
+viz/renders/
+viz/renders_pbr/*
+!viz/renders_pbr/hero.png
+!viz/renders_pbr/closeup.png
+viz/MUJOCO_LOG.TXT
+__pycache__/

@@ -1,0 +1,562 @@
+"""Generate every procedural asset for the surgisim visual model.
+
+Writes into assets/:
+  brain_surface.obj / brain_texture.png   cortex patch: rounded gyri, narrow sulci,
+                                          baked cavity shading and a painted vessel network
+  bone.obj, scalp.obj, drape.obj, dura.obj  craniotomy anatomy: cut bone edge, scalp edge,
+                                          sterile drape, rolled dura lip
+  bone_tex.png, skin_tex.png, drape_tex.png
+
+and splices vessels, insertion targets and threads into insertion_robot.xml
+(between the GENERATED markers).
+
+Everything is seeded, so the same SEED always gives the same brain.
+    python gen_assets.py
+"""
+import os
+
+import cv2
+import numpy as np
+from PIL import Image
+from scipy import ndimage as ndi
+from scipy.spatial import Delaunay
+
+SEED = 7
+OUT = "assets"
+MM = 1e-3
+
+# ---- cortex ----
+R = 0.0215            # cortex patch radius, m
+H = 0.0062            # dome height at the center, m
+SULCUS_DEPTH = 0.0019  # deep (major) sulci, m
+MINOR_DEPTH = 0.0007   # shallow (minor) sulci, m
+SULCUS_WIDTH = 0.100   # smaller = narrower sulci
+GYRUS_SIZE = 0.0100    # spacing between major folds, m
+MINOR_SIZE = 0.0056    # spacing between minor folds, m
+MESH_SPACING = 0.00019   # coarse spacing on flat crowns
+MESH_FINE = 0.00009      # fine spacing on steep sulcus walls
+TEX = 2048
+
+# ---- head (skull ellipsoid, window at the top) ----
+ZC, A, B, C = 0.040, 0.066, 0.056, 0.035   # skull outer ellipsoid
+RH_IN, RH_OUT = 0.0222, 0.0250             # craniotomy radius at inner / outer bone surface
+BONE_T = 0.0062                            # bone thickness at the window
+BRAIN_Z = ZC + C * np.sqrt(1 - (RH_OUT / A) ** 2) - BONE_T   # world z of the cortex rim
+
+rng = np.random.default_rng(SEED)
+GRAD = rng.normal(size=(64, 64, 2))
+GRAD /= np.linalg.norm(GRAD, axis=-1, keepdims=True)
+
+
+# ---------------------------------------------------------------- noise helpers
+def perlin(x, y):
+    """2D gradient noise in roughly [-0.7, 0.7]."""
+    xi, yi = np.floor(x).astype(int), np.floor(y).astype(int)
+    xf, yf = x - xi, y - yi
+
+    def dot(ix, iy, dx, dy):
+        g = GRAD[ix % 64, iy % 64]
+        return g[..., 0] * dx + g[..., 1] * dy
+
+    fade = lambda t: t * t * t * (t * (t * 6 - 15) + 10)
+    u, v = fade(xf), fade(yf)
+    n00 = dot(xi, yi, xf, yf)
+    n10 = dot(xi + 1, yi, xf - 1, yf)
+    n01 = dot(xi, yi + 1, xf, yf - 1)
+    n11 = dot(xi + 1, yi + 1, xf - 1, yf - 1)
+    return (n00 * (1 - u) + n10 * u) * (1 - v) + (n01 * (1 - u) + n11 * u) * v
+
+
+def fbm(x, y, octaves=4, seed_shift=0.0):
+    out, amp, f = 0.0, 1.0, 1.0
+    for o in range(octaves):
+        out = out + amp * perlin(x * f + seed_shift + 7.3 * o, y * f + seed_shift * 0.5 + 3.1 * o)
+        amp *= 0.5
+        f *= 2.0
+    return out
+
+
+def smoothstep(a, b, x):
+    t = np.clip((x - a) / (b - a), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+# ---------------------------------------------------------------- cortex surface
+def _fold(x, y, size, shift, width):
+    k = 1.0 / size
+    wx = perlin(x * k * 0.6 + 11.3 + shift, y * k * 0.6 + 4.1)
+    wy = perlin(x * k * 0.6 + 2.7, y * k * 0.6 + 17.9 + shift)
+    n = perlin(x * k + 1.6 * wx + shift, y * k + 1.6 * wy)
+    n += 0.30 * perlin(x * k * 2.1 + 5.0, y * k * 2.1 + 9.0 + shift)
+    w = width * (0.80 + 0.55 * perlin(x / 0.009 + 40.0 + shift, y / 0.009 + 3.0))   # width varies along a fold
+    return np.exp(-(n / w) ** 2)
+
+
+def fold_field(x, y):
+    """Deep-sulcus strength in [0, 1]: 1 along the bottom of a major fold."""
+    return _fold(x, y, GYRUS_SIZE, 0.0, SULCUS_WIDTH)
+
+
+def minor_field(x, y):
+    return _fold(x, y, MINOR_SIZE, 50.0, SULCUS_WIDTH * 0.9)
+
+
+def dome(r):
+    return H * np.sqrt(np.clip(1 - (r / R) ** 2, 0, 1))
+
+
+def surface_z(x, y):
+    """Height of the cortex above the rim plane."""
+    x, y = np.asarray(x, float), np.asarray(y, float)
+    r = np.hypot(x, y)
+    edge = smoothstep(0.0, 0.10 * R, R - r)          # folds flatten toward the rim
+    f = fold_field(x, y)
+    g = minor_field(x, y)
+    depth_var = 0.80 + 0.40 * perlin(x / 0.006 + 31.0, y / 0.006 + 12.0)
+    major = SULCUS_DEPTH * depth_var * f ** 1.25      # rounded V-profile, not a flat-bottomed trench
+    minor = MINOR_DEPTH * g ** 1.25 * (1 - f)
+    crown = 0.00040 * (1 - f) * (perlin(x / 0.0045 + 3.0, y / 0.0045 + 19.0) + 0.45)   # gyral swelling
+    tert = 0.00012 * (1 - f) * perlin(x / 0.0013 + 5.0, y / 0.0013 + 8.0)              # tertiary wrinkles
+    micro = 0.00002 * perlin(x / 0.00045 + 1.0, y / 0.00045 + 2.0)                     # pial micro-undulation
+    return dome(r) + edge * (crown + tert + micro - major - minor)
+
+
+def surface_grad(x, y, d=4e-5):
+    gx = (surface_z(x + d, y) - surface_z(x - d, y)) / (2 * d)
+    gy = (surface_z(x, y + d) - surface_z(x, y - d)) / (2 * d)
+    return gx, gy
+
+
+def write_obj(path, V, UV, N, F):
+    with open(path, "w") as f:
+        f.write("# surgisim asset (generated by gen_assets.py)\n")
+        f.write("\n".join(f"v {a:.5f} {b:.5f} {c:.5f}" for a, b, c in V) + "\n")
+        f.write("\n".join(f"vt {a:.4f} {b:.4f}" for a, b in UV) + "\n")
+        f.write("\n".join(f"vn {a:.3f} {b:.3f} {c:.3f}" for a, b, c in N) + "\n")
+        f.write("\n".join(f"f {a+1}/{a+1}/{a+1} {b+1}/{b+1}/{b+1} {c+1}/{c+1}/{c+1}" for a, b, c in F) + "\n")
+
+
+def hex_points(ds, jitter_seed):
+    ny = int(R / (ds * 0.8660254)) + 2
+    nx = int(R / ds) + 2
+    jj, ii = np.mgrid[-ny:ny + 1, -nx:nx + 1]
+    px = (ii + 0.5 * (jj % 2)) * ds
+    py = jj * ds * 0.8660254
+    ok = np.hypot(px, py) < R - 0.6 * ds
+    pts = np.stack([px[ok], py[ok]], 1)
+    return pts + np.random.default_rng(jitter_seed).normal(0, 0.03 * ds, pts.shape)
+
+
+def build_brain_mesh():
+    ds = MESH_SPACING
+    # Adaptive density: a fine lattice where the surface is steep, a coarse one elsewhere.
+    gs = 0.00005
+    gg = np.arange(-R, R + gs, gs)
+    GX, GY = np.meshgrid(gg, gg)
+    gyy, gxx = np.gradient(surface_z(GX, GY), gs)
+    steep = np.hypot(gxx, gyy) > 2.2
+    steep = ndi.binary_dilation(steep, iterations=int(0.00022 / gs))
+
+    def in_steep(p):
+        iu = np.clip(((p[:, 0] + R) / gs).astype(int), 0, len(gg) - 1)
+        iv = np.clip(((p[:, 1] + R) / gs).astype(int), 0, len(gg) - 1)
+        return steep[iv, iu]
+
+    coarse = hex_points(ds, SEED + 5)
+    fine = hex_points(MESH_FINE, SEED + 6)
+    pts = np.vstack([coarse[~in_steep(coarse)], fine[in_steep(fine)]])
+    nb = int(2 * np.pi * R / ds)
+    th = np.linspace(0, 2 * np.pi, nb, endpoint=False)
+    ring = np.stack([R * np.cos(th), R * np.sin(th)], 1)
+    P2 = np.vstack([pts, ring])
+    tri = Delaunay(P2).simplices
+    # orient counter-clockwise (normals up)
+    a, b, c = P2[tri[:, 0]], P2[tri[:, 1]], P2[tri[:, 2]]
+    area = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    tri[area < 0] = tri[area < 0][:, ::-1]
+    cen = (P2[tri[:, 0]] + P2[tri[:, 1]] + P2[tri[:, 2]]) / 3
+    tri = tri[np.hypot(cen[:, 0], cen[:, 1]) < R]
+    z = surface_z(P2[:, 0], P2[:, 1])
+    gx, gy = surface_grad(P2[:, 0], P2[:, 1])
+    nrm = np.stack([-gx, -gy, np.ones_like(gx)], 1)
+    nrm /= np.linalg.norm(nrm, axis=1, keepdims=True)
+    V = np.column_stack([P2, z])
+    UV = np.column_stack([P2[:, 0] / (2 * R) + 0.5, P2[:, 1] / (2 * R) + 0.5])
+    F = [tuple(t) for t in tri]
+    # skirt + flat bottom so the mesh is closed (hidden under the dura lip)
+    n0 = len(V)
+    rv = np.arange(len(pts), len(P2))                      # ring vertex ids (CCW)
+    bot = -0.0035
+    V2 = [V]; UV2 = [UV]; N2 = [nrm]
+    top_dup = np.column_stack([ring, z[rv]])
+    bot_ring = np.column_stack([ring, np.full(nb, bot)])
+    out_n = np.column_stack([np.cos(th), np.sin(th), np.zeros(nb)])
+    V2 += [top_dup, bot_ring, np.array([[0, 0, bot]])]
+    UV2 += [UV[rv], UV[rv], np.array([[0.5, 0.5]])]
+    N2 += [out_n, out_n, np.array([[0, 0, -1.0]])]
+    t0, b0, c0 = n0, n0 + nb, n0 + 2 * nb
+    for k in range(nb):
+        k2 = (k + 1) % nb
+        F.append((t0 + k, b0 + k, b0 + k2))
+        F.append((t0 + k, b0 + k2, t0 + k2))
+        F.append((c0, b0 + k2, b0 + k))
+    V, UV, N = np.vstack(V2), np.vstack(UV2), np.vstack(N2)
+    write_obj(f"{OUT}/brain_surface.obj", V, UV, N, F)
+    print(f"brain mesh: {len(V)} vertices, {len(F)} faces")
+
+
+# ---------------------------------------------------------------- cortex texture
+def paint_vessels(size, seed):
+    """Branching network of arteries and veins on a 2x supersampled canvas -> two masks."""
+    S = 2
+    n = size * S
+    pxm = 2 * R / n                                   # meters per canvas pixel
+    r2 = np.random.default_rng(seed)
+    art = np.zeros((n, n), np.uint8)
+    vein = np.zeros((n, n), np.uint8)
+
+    def to_px(p):
+        return (int(round((p[0] / pxm) + n / 2)), int(round((p[1] / pxm) + n / 2)))
+
+    def grow(canvas, p, heading, width_mm, branch_p):
+        stack = [(np.array(p, float), heading, width_mm)]
+        while stack:
+            q, h, w = stack.pop()
+            for _ in range(140):
+                if w < 0.025:
+                    break
+                h += r2.normal(0, 0.20)
+                step = r2.uniform(0.18, 0.34) * MM
+                q2 = q + step * np.array([np.cos(h), np.sin(h)])
+                if np.hypot(*q2) > R * 0.985:
+                    break
+                th = max(1, int(round(w * MM / pxm)))
+                cv2.line(canvas, to_px(q), to_px(q2), 255, th, cv2.LINE_AA)
+                q, w = q2, w * 0.985
+                if r2.random() < branch_p and w > 0.04:
+                    sign = r2.choice([-1, 1])
+                    stack.append((q.copy(), h + sign * r2.uniform(0.45, 0.95), w * r2.uniform(0.62, 0.82)))
+            # tiny terminal twigs
+    for i in range(7):                                # arteries: finer, bright red
+        a0 = r2.uniform(0, 2 * np.pi)
+        p = R * 0.97 * np.array([np.cos(a0), np.sin(a0)])
+        grow(art, p, a0 + np.pi + r2.normal(0, 0.5), r2.uniform(0.07, 0.11), 0.045)
+    for i in range(3):                                # veins: thicker, dark purple
+        a0 = r2.uniform(0, 2 * np.pi)
+        p = R * 0.97 * np.array([np.cos(a0), np.sin(a0)])
+        grow(vein, p, a0 + np.pi + r2.normal(0, 0.4), r2.uniform(0.12, 0.17), 0.025)
+    art = cv2.resize(art, (size, size), interpolation=cv2.INTER_AREA) / 255.0
+    vein = cv2.resize(vein, (size, size), interpolation=cv2.INTER_AREA) / 255.0
+    return cv2.GaussianBlur(art, (0, 0), 0.7), cv2.GaussianBlur(vein, (0, 0), 0.8)
+
+
+def brain_maps():
+    """Colour and cavity maps shared by the classic texture (build_brain_texture) and the
+    PBR maps (make_pbr.py). Returns the cortex colour with vessels painted but *no* baked shading."""
+    g = (np.arange(TEX) + 0.5) / TEX
+    X, Y = np.meshgrid((g - 0.5) * 2 * R, (g - 0.5) * 2 * R)
+    Z = surface_z(X, Y)
+    f = np.maximum(fold_field(X, Y), 0.75 * minor_field(X, Y))
+    px = 2 * R / TEX
+    blur = lambda a, s: ndi.gaussian_filter(a, s / px)
+    cav_small = np.clip((blur(Z, 0.00045) - Z) / 0.00055, 0, 1)
+    cav_wide = np.clip((blur(Z, 0.0016) - Z) / 0.0015, 0, 1)
+    ao = np.clip(0.55 * cav_small + 0.75 * cav_wide, 0, 1)
+
+    gyrus = np.array([0.93, 0.74, 0.67])
+    warm = np.array([0.91, 0.65, 0.58])
+    milk = np.array([0.94, 0.84, 0.74])
+    sulc = np.array([0.60, 0.25, 0.27])
+    mottle = fbm(X / 0.0040 + 4.0, Y / 0.0040 + 9.0, 3)
+    img = lerp(gyrus, warm, np.clip(0.5 + 0.9 * mottle, 0, 1)[..., None])
+    milk_m = smoothstep(0.10, 0.50, fbm(X / 0.0028 + 21.0, Y / 0.0028 + 2.0, 3)) * (1 - f)
+    img = lerp(img, milk, (0.42 * milk_m)[..., None])
+    img = lerp(img, sulc, (0.70 * smoothstep(0.08, 0.75, f))[..., None])
+    grain = fbm(X / 0.00035 + 40.0, Y / 0.00035 + 11.0, 2)
+    img = img * (1 + 0.035 * grain[..., None])
+
+    art, vein = paint_vessels(TEX, SEED + 11)
+    img = lerp(img, np.array([0.80, 0.09, 0.10]), (0.90 * art)[..., None])
+    img = lerp(img, np.array([0.34, 0.10, 0.27]), (0.92 * vein)[..., None])
+
+    return dict(X=X, Y=Y, Z=Z, f=f, ao=ao, base=img, art=art, vein=vein, sulc=sulc)
+
+
+def build_brain_texture():
+    M = brain_maps()
+    img, ao, sulc, Z = M["base"], M["ao"], M["sulc"], M["Z"]
+    img = img * (1 - 0.42 * ao[..., None])             # baked cavity shading
+    img = lerp(img, sulc * 0.70, (0.28 * ao)[..., None])
+    img = np.clip(img, 0, 1)
+    # OBJ texture v runs bottom-to-top; image rows run top-to-bottom.
+    Image.fromarray((img[::-1] * 255).astype(np.uint8)).save(f"{OUT}/brain_texture.png")
+    print(f"brain texture {TEX}x{TEX}")
+    return Z
+
+
+# ---------------------------------------------------------------- head: parametric surfaces
+def grid_surface(P, up=True):
+    """P: (ns, nphi, 3), phi periodic, s increasing outward -> verts, normals, faces."""
+    ns, nphi, _ = P.shape
+    V = P.reshape(-1, 3)
+    dPs = np.gradient(P, axis=0)
+    dPk = (np.roll(P, -1, 1) - np.roll(P, 1, 1)) / 2
+    N = np.cross(dPs, dPk).reshape(-1, 3)
+    N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+    idx = lambda i, k: i * nphi + (k % nphi)
+    F = []
+    for i in range(ns - 1):
+        for k in range(nphi):
+            a, b, c, d = idx(i, k), idx(i, k + 1), idx(i + 1, k), idx(i + 1, k + 1)
+            F.append((a, c, d))
+            F.append((a, d, b))
+    return V, N, F
+
+
+def ell_z(r, phi, eps=0.0):
+    x, y = r * np.cos(phi), r * np.sin(phi)
+    a, b, c = A + eps, B + eps, C + eps
+    return ZC + c * np.sqrt(np.clip(1 - (x / a) ** 2 - (y / b) ** 2, 0, None))
+
+
+def ell_rmax(phi, frac, eps=0.0):
+    a, b = A + eps, B + eps
+    return frac / np.sqrt((np.cos(phi) / a) ** 2 + (np.sin(phi) / b) ** 2)
+
+
+def unwrap_uv(P, span):
+    """Texture coords that follow the profile's arc length, so steep walls are not stretched."""
+    r = np.hypot(P[..., 0], P[..., 1])
+    seg = np.hypot(np.diff(r, axis=0), np.diff(P[..., 2], axis=0))
+    s_acc = np.vstack([np.zeros((1, P.shape[1])), np.cumsum(seg, axis=0)])
+    rr = r[0:1, :] + s_acc
+    ph = np.arctan2(P[..., 1], P[..., 0])
+    return np.column_stack([(0.5 + rr * np.cos(ph) / span).ravel(), (0.5 + rr * np.sin(ph) / span).ravel()])
+
+
+def save_head_mesh(name, P, span=0.19):
+    V, N, F = grid_surface(P)
+    write_obj(f"{OUT}/{name}.obj", V, unwrap_uv(P, span), N, F)
+    print(f"{name}: {len(V)} vertices")
+
+
+def build_head():
+    nphi = 300
+    phi = np.linspace(0, 2 * np.pi, nphi, endpoint=False)
+    cut_noise = 0.00022 * fbm(np.cos(phi) * 3 + 5, np.sin(phi) * 3 + 2, 3)     # irregular saw cut
+
+    def rho(r, ph):
+        return r  # placeholder for readability
+
+    # ---- bone: bevelled cut wall + exposed skull surface ----
+    r_end = 0.0345
+    n_wall, n_top = 14, 56
+    P = np.zeros((n_wall + n_top, nphi, 3))
+    for k, ph in enumerate(phi):
+        ro = RH_OUT + cut_noise[k]
+        ri = RH_IN + cut_noise[k]
+        z_top = ell_z(ro, ph)
+        # wall from the inner edge up to the outer rim, with a rounded top edge
+        t = np.linspace(0, 1, n_wall)
+        wr = lerp(ri, ro, t ** 1.4)
+        wz = lerp(z_top - BONE_T, z_top, t) - 0.0007 * (1 - smoothstep(0.55, 1.0, t)) * 0
+        s = np.linspace(0, 1, n_top + 1)[1:]
+        tr = ro + (r_end - ro) * s
+        tz = ell_z(tr, ph) + 0.00018 * fbm(tr * np.cos(ph) / 0.0035, tr * np.sin(ph) / 0.0035, 3)
+        P[:n_wall, k, 0] = wr * np.cos(ph); P[:n_wall, k, 1] = wr * np.sin(ph); P[:n_wall, k, 2] = wz
+        P[n_wall:, k, 0] = tr * np.cos(ph); P[n_wall:, k, 1] = tr * np.sin(ph); P[n_wall:, k, 2] = tz
+    save_head_mesh("bone", P)
+
+    # ---- scalp: rolled cut edge, then skin up to the drape ----
+    rho_s = 0.0045
+    r_s0, r_s1 = r_end - 0.0015, 0.0515
+    n_lip, n_sk = 14, 48
+    P = np.zeros((n_lip + n_sk, nphi, 3))
+    wob = 0.0007 * fbm(np.cos(phi) * 2.5 + 9, np.sin(phi) * 2.5 + 4, 3)
+    for k, ph in enumerate(phi):
+        r0 = r_s0 + wob[k]
+        zb = ell_z(r0, ph)
+        th = np.linspace(0, np.pi / 2, n_lip)
+        lr = r0 + rho_s * (1 - np.cos(th))
+        lz = zb + rho_s * np.sin(th)
+        sk_r = np.linspace(r0 + rho_s, r_s1, n_sk + 1)[1:]
+        sk_z = ell_z(sk_r, ph) + rho_s
+        P[:n_lip, k, 0] = lr * np.cos(ph); P[:n_lip, k, 1] = lr * np.sin(ph); P[:n_lip, k, 2] = lz
+        P[n_lip:, k, 0] = sk_r * np.cos(ph); P[n_lip:, k, 1] = sk_r * np.sin(ph); P[n_lip:, k, 2] = sk_z
+    save_head_mesh("scalp", P)
+
+    # ---- drape: rolled edge, then cloth over the head and down to the table ----
+    eps_d = 0.0105
+    rd0 = 0.0500
+    n_lip, n_cl, n_sk = 12, 64, 28
+    z_floor = 0.0025
+    P = np.zeros((n_lip + n_cl + n_sk, nphi, 3))
+    for k, ph in enumerate(phi):
+        wr = 0.0009 * fbm(np.cos(ph) * 2 + 1, np.sin(ph) * 2 + 7, 3)
+        r0 = rd0 + wr
+        z_s = ell_z(r0, ph) + rho_s
+        rcap = r0 + 0.0042
+        z_cap = ell_z(rcap, ph, eps_d)
+        th = np.linspace(0, np.pi / 2, n_lip)
+        lr = r0 + (rcap - r0) * (1 - np.cos(th))
+        lz = z_s + (z_cap - z_s) * np.sin(th)
+        rmax = ell_rmax(ph, 0.965, eps_d)
+        s = np.linspace(0, 1, n_cl + 1)[1:]
+        cr = rcap + (rmax - rcap) * (1 - (1 - s) ** 1.7)
+        cz = ell_z(cr, ph, eps_d)
+        # soft fabric wrinkles that grow away from the opening
+        grow = smoothstep(rcap, rmax, cr)
+        wrinkle = (0.0011 * perlin(cr * 150 + 3.0, np.full_like(cr, ph * 3.0))
+                   + 0.0009 * np.sin(ph * 11 + 2.5 * perlin(cr * 40, np.full_like(cr, ph * 2.0)))) * (0.25 + grow)
+        cz = cz + wrinkle
+        cr = cr + 0.0008 * grow * perlin(np.full_like(cr, ph * 5.0), cr * 90)
+        zend = cz[-1]
+        t = np.linspace(0, 1, n_sk + 1)[1:]
+        sr = cr[-1] + 0.0045 * t ** 1.3 + 0.0012 * np.sin(ph * 17 + t * 5) * t
+        sz = zend + (z_floor - zend) * t
+        P[:n_lip, k, 0] = lr * np.cos(ph); P[:n_lip, k, 1] = lr * np.sin(ph); P[:n_lip, k, 2] = lz
+        P[n_lip:n_lip + n_cl, k, 0] = cr * np.cos(ph); P[n_lip:n_lip + n_cl, k, 1] = cr * np.sin(ph); P[n_lip:n_lip + n_cl, k, 2] = cz
+        P[n_lip + n_cl:, k, 0] = sr * np.cos(ph); P[n_lip + n_cl:, k, 1] = sr * np.sin(ph); P[n_lip + n_cl:, k, 2] = sz
+    save_head_mesh("drape", P, span=0.34)
+
+    # ---- dura: rolled lip around the cortex (z relative to world, rim at BRAIN_Z) ----
+    n_prof = 26
+    P = np.zeros((n_prof, nphi, 3))
+    wob = 0.00028 * fbm(np.cos(phi) * 5 + 2, np.sin(phi) * 5 + 8, 3)
+    thick = 0.0006 + 0.00022 * fbm(np.cos(phi) * 4 + 6, np.sin(phi) * 4 + 1, 3)
+    for k, ph in enumerate(phi):
+        rc = 0.0227 + wob[k]
+        rho_d = thick[k]
+        zr = BRAIN_Z + 0.00035
+        th = np.linspace(np.pi, 0, n_prof)           # inner foot -> over the lip -> outer foot
+        pr = rc + 1.9 * rho_d * np.cos(th)
+        pz = zr + rho_d * np.sin(th) ** 0.8 + 0.0003 * (np.cos(th) > 0)
+        P[:, k, 0] = pr * np.cos(ph); P[:, k, 1] = pr * np.sin(ph); P[:, k, 2] = pz
+    V, N, F = grid_surface(P)
+    write_obj(f"{OUT}/dura.obj", V, unwrap_uv(P, 0.06), N, F)
+    print(f"dura: {len(V)} vertices")
+
+
+def build_head_textures():
+    n = 1024
+    g = (np.arange(n) + 0.5) / n
+    X, Y = np.meshgrid(g * 0.19, g * 0.19)
+
+    def save(name, base, var, extra=None):
+        n1 = fbm(X / 0.012, Y / 0.012, 4)
+        n2 = fbm(X / 0.0016, Y / 0.0016, 2)
+        img = np.array(base)[None, None, :] * (1 + var * n1[..., None] + 0.5 * var * n2[..., None])
+        if extra is not None:
+            img = extra(img)
+        Image.fromarray((np.clip(img, 0, 1)[::-1] * 255).astype(np.uint8)).save(f"{OUT}/{name}.png")
+
+    save("bone_tex", [0.91, 0.86, 0.75], 0.08)
+    save("skin_tex", [0.88, 0.64, 0.53], 0.06)
+
+    def weave(img):
+        w = 0.5 + 0.5 * np.sin(X * 2 * np.pi / 0.0011) * np.sin(Y * 2 * np.pi / 0.0011)
+        return img * (0.965 + 0.05 * w[..., None])
+    save("drape_tex", [0.19, 0.50, 0.57], 0.045, weave)
+
+
+# ---------------------------------------------------------------- vessels, targets, threads
+def catmull(pts, n):
+    pts = np.asarray(pts, float)
+    pts = np.vstack([pts[0], pts, pts[-1]])
+    out = []
+    for i in range(1, len(pts) - 2):
+        p0, p1, p2, p3 = pts[i - 1], pts[i], pts[i + 1], pts[i + 2]
+        for t in np.linspace(0, 1, n, endpoint=False):
+            out.append(0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t
+                              + (-p0 + 3 * p1 - 3 * p2 + p3) * t ** 3))
+    out.append(pts[-2])
+    return np.array(out)
+
+
+# (control points in mm, start radius, end radius in mm, kind)
+VESSELS = [
+    ([(-21, 5), (-14, 3.5), (-7, 5.5), (0, 3), (7, 0.5), (14, 3), (21, 1.5)], 0.27, 0.19, "vein"),
+    ([(-1.5, 4.0), (-3.5, 9.5), (-2, 14), (1.5, 20)], 0.15, 0.09, "artery"),
+    ([(3.5, 2.0), (6.5, -4), (8.5, -10), (6, -16), (3.5, -20.5)], 0.16, 0.09, "artery"),
+    ([(-12, 4.2), (-14, -2), (-12.5, -8), (-15, -14)], 0.20, 0.13, "vein"),
+    ([(11, 2.5), (14.5, 8), (12, 14), (14, 16)], 0.12, 0.07, "artery"),
+    ([(-6.5, 4.8), (-8, 10), (-12, 15)], 0.11, 0.07, "artery"),
+]
+
+
+def build_scene_block(Z):
+    px = 2 * R / TEX
+    zsmooth = ndi.gaussian_filter(Z, 0.0009 / px)
+    zbridge = np.maximum(Z, zsmooth)
+
+    def sample(grid, x, y):
+        u = (np.asarray(x) / (2 * R) + 0.5) * TEX - 0.5
+        v = (np.asarray(y) / (2 * R) + 0.5) * TEX - 0.5
+        return ndi.map_coordinates(grid, [np.atleast_1d(v), np.atleast_1d(u)], order=1, mode="nearest")
+
+    lines, centers = [], []
+    for vi, (cps, r0, r1, kind) in enumerate(VESSELS):
+        pts = catmull([(x * MM, y * MM) for x, y in cps], 8)
+        pts = pts[np.hypot(pts[:, 0], pts[:, 1]) < R * 0.985]
+        n = len(pts)
+        zs = sample(zbridge, pts[:, 0], pts[:, 1])
+        for k in range(n - 1):
+            rad = (r0 + (r1 - r0) * k / max(n - 2, 1)) * MM
+            (xa, ya), (xb, yb) = pts[k], pts[k + 1]
+            za, zb = zs[k] + 0.35 * rad, zs[k + 1] + 0.35 * rad
+            lines.append(f'      <geom name="vessel_{vi}_{k}" type="capsule" fromto="{xa:.5f} {ya:.5f} {za:.5f}  {xb:.5f} {yb:.5f} {zb:.5f}" size="{rad:.5f}" material="{kind}"/>')
+        centers.append(pts)
+    centers = np.vstack(centers)
+
+    # Targets: on flat gyral crowns, >=2.4 mm from any vessel, 4 mm apart.
+    trng = np.random.default_rng(SEED + 1)
+    targets = []
+    tries = 0
+    while len(targets) < 8 and tries < 100000:
+        tries += 1
+        x, y = trng.uniform(-0.016, 0.016, 2)
+        if np.hypot(x, y) > 0.0165:
+            continue
+        if max(float(fold_field(np.array(x), np.array(y))), float(minor_field(np.array(x), np.array(y)))) > 0.06:
+            continue
+        gx, gy = surface_grad(np.array(x), np.array(y))
+        if np.hypot(gx, gy) > 0.22:
+            continue
+        if np.min(np.hypot(centers[:, 0] - x, centers[:, 1] - y)) < 0.0024:
+            continue
+        if any(np.hypot(x - a, y - b) < 0.004 for a, b in targets):
+            continue
+        targets.append((x, y))
+    assert len(targets) == 8, f"only found {len(targets)} targets"
+    targets.sort(key=lambda p: (round(-p[1] / 0.008), p[0]))
+
+    lines.append("      <!-- Planned insertion targets: flat gyral crowns, clear of vessels -->")
+    for i, (x, y) in enumerate(targets, 1):
+        z = float(surface_z(x, y))
+        lines.append(f'      <site name="target_{i}" class="target" pos="{x:.5f} {y:.5f} {z + 0.00015:.5f}"/>')
+    lines.append("      <!-- Inserted threads: hidden (alpha 0) until playback reveals them -->")
+    for i, (x, y) in enumerate(targets, 1):
+        z = float(surface_z(x, y))
+        lines.append(f'      <geom name="thread_{i}" class="thread" fromto="{x:.5f} {y:.5f} {z - 0.0003:.5f}  {x + 0.00018:.5f} {y + 0.00018:.5f} {z + 0.0022:.5f}" rgba="0.55 0.85 0.95 0"/>')
+
+    xml = open("insertion_robot.xml").read()
+    a = xml.index("<!-- GENERATED:BEGIN")
+    a = xml.index("\n", a) + 1
+    b = xml.index("      <!-- GENERATED:END -->")
+    xml = xml[:a] + "\n".join(lines) + "\n" + xml[b:]
+    open("insertion_robot.xml", "w").write(xml)
+    print(f"spliced {sum(l.count('name=\"vessel_') for l in lines)} vessel segments and {len(targets)} targets")
+
+
+if __name__ == "__main__":
+    os.makedirs(OUT, exist_ok=True)
+    print(f"brain rim world z = {BRAIN_Z:.5f}")
+    build_brain_mesh()
+    Zgrid = build_brain_texture()
+    build_head()
+    build_head_textures()
+    build_scene_block(Zgrid)
