@@ -6,8 +6,9 @@
     python render_video.py --targets 1,4,6        # only some targets
     python render_video.py --software             # no GPU (very slow)
 
-The motion here is a simple scripted stand-in (move, descend, insert, retract). The Rust simulator
-is the source of truth for real runs; this script only draws.
+For every thread the needle goes back to the implant, hooks the thread's loop, carries it to its
+target, inserts it and retracts. The motion here is a simple stand-in. The Rust simulator is the
+source of truth for real runs; this script only draws.
 
 Needs:  pip install "imageio[ffmpeg]"
 """
@@ -29,6 +30,11 @@ INSERT_DEPTH = 0.0015     # how far the tip goes into the tissue, m
 # phase durations, seconds
 T_MOVE, T_DESCEND, T_INSERT, T_DWELL, T_RETRACT = 0.9, 0.45, 0.30, 0.15, 0.60
 T_INTRO, T_OUTRO = 1.2, 2.0
+# picking a thread up from the implant
+T_PICK_DESCEND, T_HOOK, T_PICK_LIFT = 0.30, 0.25, 0.30
+PICKUP_CLEARANCE = 0.0002  # tip height above the top of the implant when it hooks a loop, m
+# long moves between the implant and a target take longer than short ones
+LEG_SPEED, T_LEG_MIN, T_LEG_MAX = 0.045, 0.5, 1.4   # m/s, s, s
 
 
 def ease(u):
@@ -80,6 +86,11 @@ class Robot:
             self.tail_pts[i] = np.array(pts)          # brain frame, target -> implant
             for g in self.tails[i]:
                 m.geom_rgba[g][3] = 0.0
+        # Where the needle hooks thread i: on top of the implant, where that thread leaves it.
+        cap = m.geom("implant_cap")
+        top = cap.pos[2] + cap.size[1]
+        self.pickup = {i: self.brain_pos + np.array([self.tail_pts[i][-1][0], self.tail_pts[i][-1][1],
+                                                     top + PICKUP_CLEARANCE]) for i in self.tails}
         for g in self.carry:
             m.geom_rgba[g][3] = 0.0
         m.site_rgba[m.site("needle_tip").id][3] = 0.0   # hide the debug marker on the tip
@@ -91,8 +102,10 @@ class Robot:
         p1 = P[-1]
         inward = p1[:2] - end[:2]
         inward = np.append(inward / (np.linalg.norm(inward) + 1e-9), 0.0)
-        c1 = end + np.array([0, 0, 0.0045])
-        c2 = p1 - inward * 0.004 + np.array([0, 0, 0.0015])
+        # A short thread has no slack to arch with: fade the arch in over the first 8 mm.
+        lift = float(np.clip(np.linalg.norm(end - p1) / 0.008, 0.0, 1.0))
+        c1 = end + np.array([0, 0, 0.0045]) * lift
+        c2 = p1 - inward * 0.004 * lift + np.array([0, 0, 0.0015]) * lift
         return _bezier(end, c1, c2, p1, len(P))
 
     def pose_carry(self, pts):
@@ -156,9 +169,21 @@ def timeline(robot, targets, fps):
     for i in targets:
         t = pts[i]
         above = np.array([t[0], t[1], t[2] + TRAVEL_HEIGHT])
+        pk = robot.pickup[i]
+        pk_above = np.array([pk[0], pk[1], pk[2] + TRAVEL_HEIGHT])
+
+        def leg(a, b):
+            return float(np.clip(np.linalg.norm(b - a) / LEG_SPEED, T_LEG_MIN, T_LEG_MAX))
+
+        # back to the implant, empty-handed, then down onto thread i's loop
         a = cur.copy()
-        # the needle picks up thread i and carries it over the target
-        add(T_MOVE, lambda u, a=a, b=above, i=i: robot.place(*(a + (b - a) * ease(u)), carry=i))
+        add(leg(a, pk_above), lambda u, a=a, b=pk_above: robot.place(*(a + (b - a) * ease(u))))
+        add(T_PICK_DESCEND, lambda u, b=pk_above, p=pk: robot.place(p[0], p[1], b[2] + (p[2] - b[2]) * ease(u)))
+        # the needle hooks the loop and lifts: the thread pays out from the implant
+        add(T_HOOK, lambda u, p=pk, i=i: robot.place(p[0], p[1], p[2], carry=i))
+        add(T_PICK_LIFT, lambda u, p=pk, b=pk_above, i=i: robot.place(p[0], p[1], p[2] + (b[2] - p[2]) * ease(u), carry=i))
+        # carry it over the target
+        add(leg(pk_above, above), lambda u, a=pk_above, b=above, i=i: robot.place(*(a + (b - a) * ease(u)), carry=i))
         add(T_DESCEND, lambda u, b=above, t=t, i=i: robot.place(t[0], t[1], b[2] + (t[2] - b[2]) * ease(u), carry=i))
         add(T_INSERT, lambda u, t=t, i=i: robot.place(t[0], t[1], t[2] - INSERT_DEPTH * ease(u), carry=i))
         add(T_DWELL, lambda u, t=t, i=i: robot.place(t[0], t[1], t[2] - INSERT_DEPTH, carry=i))
