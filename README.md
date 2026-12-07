@@ -52,9 +52,9 @@ cargo run --release -- 200 > runs.csv   # 200 seeds per scenario, CSV out
 
 ## Roadmap
 
-- [x] Week 1: one axis, deterministic clock, seeded noise, 4 faults, CI
-- [ ] Week 2: three axes and a tissue-insertion force model
-- [ ] Week 3: gRPC boundary between controller and simulator (tonic), so the controller runs as its own process like real robot software
-- [ ] Week 4: async telemetry stream and a replay tool that re-runs any failed seed
-- [ ] Week 5: Python analysis notebook and plots; Bazel build alongside Cargo
-- [ ] Week 6: optional MuJoCo model for visualization; demo video
+- Week 1: one axis, deterministic clock, seeded noise, 4 faults, CI
+- Week 2: three axes and a tissue-insertion force model
+- Week 3: gRPC boundary between controller and simulator (tonic), so the controller runs as its own process like real robot software
+- Week 4: async telemetry stream and a replay tool that re-runs any failed seed
+- Week 5: Python analysis notebook and plots; Bazel build alongside Cargo
+- Week 6: optional MuJoCo model for visualization; demo video
