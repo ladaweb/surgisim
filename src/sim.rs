@@ -31,8 +31,11 @@ impl AxisConfig {
         assert!(min < max, "travel range must be increasing");
         self.axis.min_pos = min;
         self.axis.max_pos = max;
+        // Two physical hard stops
         self.controller.min_pos = min - TRAVEL_MARGIN;
         self.controller.max_pos = max + TRAVEL_MARGIN;
+
+        //Hand the changed config back
         self
     }
 }
