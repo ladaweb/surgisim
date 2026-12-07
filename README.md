@@ -8,7 +8,7 @@ The robot software runs against simulated hardware on a simulated clock with see
 
 ## What it models
 
-- **Three axes** (x, y, insertion depth), each with its own encoder and controller. Faults are currently injected on the depth axis only, and a fault does not yet stop the other axes.
+- **Three axes** (x, y, insertion depth), each with its own encoder and controller. Faults are currently injected on the depth axis only. When any axis goes safe, all three stop.
 - **Axis physics:** moving mass, viscous damping, motor force limit, hard travel stops (10 mm of travel).
 - **Encoder:** 1 µm resolution, 0.5 µm Gaussian noise, 2-tick latency, and lost samples.
 - **Controller:** PD position control on a speed-limited setpoint (10 mm/s insertion), running at 1 kHz.
@@ -38,7 +38,7 @@ Nominal runs finish within 0.85 µm of the target on every axis with at most 1.0
 ## Run it
 
 ```bash
-cargo test                        # 12 tests, including determinism
+cargo test                        # 17 tests, including determinism
 cargo run --release -- 200 > runs.csv   # 200 seeds per scenario, CSV out
 ```
 

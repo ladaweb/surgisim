@@ -91,6 +91,14 @@ impl Controller {
         self.safe
     }
 
+    /// Change where the controller is heading while it runs.
+    ///
+    /// Only the target changes. The setpoint keeps its current value and ramps
+    /// toward the new target at the speed limit, so the command never jumps.
+    pub fn set_target(&mut self, target: f64) {
+        self.target = target;
+    }
+
     fn enter_safe(&mut self, reason: SafeReason) {
         if self.safe.is_none() {
             self.safe = Some(reason);
@@ -200,5 +208,33 @@ mod tests {
         let u = ctrl.update(Some(0.001_040), dt);
 
         assert!((u - (-kd * 0.010)).abs() < 1e-9, "command {u}");
+    }
+
+    #[test]
+    fn changing_the_target_does_not_make_the_command_jump() {
+        let mut ctrl = Controller::new(ControllerParams::default(), 0.005);
+        let dt = 0.001;
+
+        // Hold the measured position at zero while the setpoint ramps up.
+        let mut before = 0.0;
+        for _ in 0..20 {
+            before = ctrl.update(Some(0.0), dt);
+        }
+        assert!(before > 0.0, "should be pushing forward, got {before}");
+
+        // Turn around. One tick later the command is nearly the same...
+        ctrl.set_target(-0.005);
+        let after = ctrl.update(Some(0.0), dt);
+        assert!(
+            (after - before).abs() < 0.01,
+            "jumped from {before} to {after}"
+        );
+
+        // ...and the setpoint then ramps back down until the command reverses.
+        let mut last = after;
+        for _ in 0..60 {
+            last = ctrl.update(Some(0.0), dt);
+        }
+        assert!(last < 0.0, "should be pushing backward, got {last}");
     }
 }

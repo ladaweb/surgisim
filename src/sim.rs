@@ -19,6 +19,24 @@ pub struct AxisConfig {
     pub controller: ControllerParams,
 }
 
+/// How far outside the physical travel the controller still accepts a reading.
+/// The original single axis had travel 0..10 mm and a window of -0.5..10.5 mm.
+pub const TRAVEL_MARGIN: f64 = 0.0005;
+
+impl AxisConfig {
+    /// Set this axis's travel range in both places that need it: the physical
+    /// hard stops, and the window of readings the controller accepts. Setting
+    /// them together stops the two from disagreeing.
+    pub fn with_travel(mut self, min: f64, max: f64) -> Self {
+        assert!(min < max, "travel range must be increasing");
+        self.axis.min_pos = min;
+        self.axis.max_pos = max;
+        self.controller.min_pos = min - TRAVEL_MARGIN;
+        self.controller.max_pos = max + TRAVEL_MARGIN;
+        self
+    }
+}
+
 /// One run of the simulator: targets, a duration, a seed, and any faults.
 #[derive(Debug, Clone)]
 pub struct Scenario {
@@ -85,6 +103,7 @@ pub const ARRIVAL_TOLERANCE: f64 = 10e-6;
 
 /// Each axis gets its own noise stream, so adding or reordering axes cannot
 /// change the noise another axis sees. The depth axis uses the seed itself.
+// We need different noise since real sensors dont make identical errors, the simulator should behave like the real thing
 fn axis_seed(seed: u64, i: usize) -> u64 {
     if i == DEPTH {
         seed
@@ -138,6 +157,9 @@ pub fn run(s: &Scenario) -> Report {
             }
         }
 
+        // Once any axis has gone safe, the whole robot is stopped.
+        let stopped = first_safe.is_some();
+
         for i in 0..AXES {
             let faulty = i == DEPTH;
             let axis_offset = if faulty { offset } else { 0.0 };
@@ -145,7 +167,11 @@ pub fn run(s: &Scenario) -> Report {
             axes[i].step(u[i], clock.dt());
             let reading =
                 encoders[i].read(axes[i].pos + axis_offset, &mut rngs[i], faulty && dropped);
-            u[i] = ctrls[i].update(reading, clock.dt());
+            u[i] = if stopped {
+                0.0
+            } else {
+                ctrls[i].update(reading, clock.dt())
+            };
 
             if first_safe.is_none() {
                 if let Some(reason) = ctrls[i].safe_reason() {
@@ -154,6 +180,12 @@ pub fn run(s: &Scenario) -> Report {
                 }
             }
             max_overshoot = max_overshoot.max(axes[i].pos - s.axes[i].target);
+        }
+
+        // An axis that was updated earlier in this loop than the one that just
+        // tripped has already computed a command. Cancel those too.
+        if first_safe.is_some() {
+            u = [0.0; AXES];
         }
         clock.tick();
     }
