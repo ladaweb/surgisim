@@ -6,7 +6,11 @@
 
 A deterministic simulator and fault-injection test harness for a three-axis surgical insertion robot, written in Rust.
 
-https://github.com/user-attachments/assets/a48dbbab-490d-4051-be5d-dc76cddaac0b
+
+
+https://github.com/user-attachments/assets/a533d7c8-d71d-4800-b910-ef4bd7acb108
+
+
 
 *Demo: the needle picks up each thread, carries it to a target, inserts 1.5 mm and retracts. A target turns blue once its thread is placed.*
 
